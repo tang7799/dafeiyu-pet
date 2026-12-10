@@ -388,6 +388,64 @@ ipcMain.on("dafeiyu-topmost", (_e, v) => {
 // ---- 独立聊天窗口 ----
 ipcMain.on("dafeiyu-open-chat", () => createChatWindow());
 
+// ---- WorkBuddy 账号登录（OAuth 中继） ----
+// 渲染层调 cloud.auth.signInWithOAuth 拿到授权 URL，这里开窗让用户登录，
+// 截获跳回 callback 域名的那一次导航（不能让页面真加载，否则授权码会被页面消耗掉），
+// 把完整回调 URL 原样交回渲染层，由 cloud.auth.handleWorkBuddyCallback 用本地 PKCE 换会话。
+let oauthWin = null;
+function attachOAuthCapture(bw, cbOrigin, finish) {
+  const onNav = (u) => {
+    if (!u || typeof u !== "string") return false;
+    if (u.startsWith(cbOrigin)) { finish({ ok: true, url: u }); return true; }
+    return false;
+  };
+  bw.webContents.on("will-redirect", (ev, u) => { if (onNav(u)) ev.preventDefault(); });
+  bw.webContents.on("will-navigate", (ev, u) => { if (onNav(u)) ev.preventDefault(); });
+  bw.webContents.on("did-navigate", (_e, u) => onNav(u));
+  bw.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url)) { try { bw.loadURL(url); } catch (e) {} }
+    return { action: "deny" };
+  });
+  bw.webContents.on("did-create-window", (child) => attachOAuthCapture(child, cbOrigin, finish));
+}
+
+ipcMain.handle("dafeiyu-oauth-open", async (_e, payload) => {
+  const { url, redirectTo } = payload || {};
+  if (!url || typeof url !== "string" || !/^https?:\/\//i.test(url)) return { ok: false, msg: "登录地址无效" };
+  let cbOrigin = "";
+  try { cbOrigin = new URL(String(redirectTo)).origin; } catch (e) { return { ok: false, msg: "回调地址无效" }; }
+  if (oauthWin && !oauthWin.isDestroyed()) { try { oauthWin.close(); } catch (e) {} oauthWin = null; }
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      try { if (oauthWin && !oauthWin.isDestroyed()) oauthWin.close(); } catch (e) {}
+      oauthWin = null;
+      resolve(res);
+    };
+    try {
+      oauthWin = new BrowserWindow({
+        width: 460, height: 700, title: "登录 WorkBuddy",
+        autoHideMenuBar: true, show: true, backgroundColor: "#ffffff",
+        webPreferences: { nodeIntegration: false, contextIsolation: true, partition: "persist:dafeiyu-oauth" },
+      });
+    } catch (e) {
+      return finish({ ok: false, msg: "打不开登录窗口：" + (e && e.message) });
+    }
+    attachOAuthCapture(oauthWin, cbOrigin, finish);
+    oauthWin.on("closed", () => { if (!settled) { settled = true; oauthWin = null; resolve({ ok: false, msg: "登录窗口被关掉了" }); } });
+    oauthWin.loadURL(url).catch((e) => finish({ ok: false, msg: (e && e.message) || "登录页加载失败" }));
+    setTimeout(() => finish({ ok: false, msg: "登录超时（5 分钟没完成）" }), 5 * 60 * 1000);
+  });
+});
+
+ipcMain.on("dafeiyu-oauth-cancel", () => {
+  try { if (oauthWin && !oauthWin.isDestroyed()) oauthWin.close(); } catch (e) {}
+  oauthWin = null;
+});
+
 // 聊天窗口 → 桌宠：AI 思考/空闲状态联动
 ipcMain.on("dafeiyu-chat-state", (_e, st) => {
   if (win && !win.isDestroyed()) win.webContents.send("dafeiyu-chat-state", st);

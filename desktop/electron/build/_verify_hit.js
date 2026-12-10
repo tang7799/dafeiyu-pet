@@ -8,10 +8,18 @@ const { spawn } = require("child_process");
 
 const OUT = process.argv[2] || null;
 const ROOT = path.join(__dirname, "..");
-const EXE = OUT
-  ? path.join(ROOT, OUT, "win-unpacked", (OUT === "dist" ? "DafeiyuPet.exe" : "DafeiyuPetClean.exe"))
-  : path.join(ROOT, "node_modules", "electron", "dist", "electron.exe");
-const ARGS = OUT ? ["--remote-debugging-port=9463"] : ["--remote-debugging-port=9463", ROOT];
+const fs = require("fs");
+/* 成品目录里普通版叫 DafeiyuPet.exe、干净版叫 DafeiyuPetClean.exe，按实际存在哪个取哪个 */
+let EXE, ARGS;
+if (OUT) {
+  const dir = path.join(ROOT, OUT, "win-unpacked");
+  const normal = path.join(dir, "DafeiyuPet.exe"), clean = path.join(dir, "DafeiyuPetClean.exe");
+  EXE = fs.existsSync(normal) ? normal : clean;
+  ARGS = ["--remote-debugging-port=9463"];
+} else {
+  EXE = path.join(ROOT, "node_modules", "electron", "dist", "electron.exe");
+  ARGS = ["--remote-debugging-port=9463", ROOT];
+}
 const PORT = 9463;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -147,6 +155,60 @@ const check = (name, cond, extra) => {
   await E(`pet.dispatchEvent(new PointerEvent("pointerup", { clientX: ${fc.cx}, clientY: ${fc.cy}, screenX: ${fc.scx}, screenY: ${fc.scy}, button: 0, bubbles: true, cancelable: true })); "ok"`);
   st = JSON.parse(await E(`JSON.stringify({ drag: S.dragging, cls: document.body.classList.contains("dragging") })`));
   check("松手 → dragging 类清除", st.drag === false && st.cls === false);
+
+  /* ===== 穿透状态：动画框透明区必须放行给底层应用（办公不被挡） ===== */
+  const igState = `JSON.stringify({ ig: ignoring, ui: anyUiOpen() })`;
+  /* screenX 一律在页面内现取：前面用例会挪窗口，缓存值会过期 */
+  const mvEvt = (p) => `window.dispatchEvent(new MouseEvent("mousemove", { clientX: ${p.x}, clientY: ${p.y}, screenX: ${p.x} + window.screenX, screenY: ${p.y} + window.screenY, bubbles: true })); "ok"`;
+
+  /* 8) 鱼身上 → 不穿透（可抓取） */
+  const fishPt = JSON.parse(await E(`(() => {
+    const r = fishRect();
+    return JSON.stringify({ x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 });
+  })()`));
+  await E(mvEvt(fishPt));
+  st = JSON.parse(await E(igState));
+  check("鼠标在鱼身上 → 窗口不穿透（可抓取）", st.ig === false);
+
+  /* 9) 动画框内、鱼上方透明区 → 穿透开启，不挡底下的输入框 */
+  const gapPt = JSON.parse(await E(`(() => {
+    const p = pet.getBoundingClientRect(), r = fishRect();
+    const x = Math.round((r.left + r.right) / 2);
+    const y = Math.round(p.top + 6);          /* 框顶内侧：身体上方的透明留白 */
+    return JSON.stringify({ x, y, overFish: hitTest(x, y) });
+  })()`));
+  check("前置：采样点确实不在鱼身上", gapPt.overFish === false);
+  await E(mvEvt(gapPt));
+  st = JSON.parse(await E(igState));
+  check("动画框内透明区 → 穿透开启（放行点击）", st.ig === true);
+
+  /* 10) 鱼游走后，静止鼠标原地恢复穿透（主循环每帧校正，不依赖 mousemove） */
+  await E(`lastMouse.sx = ${fishPt.x} + window.screenX; lastMouse.sy = ${fishPt.y} + window.screenY;
+    S.x += 260; clampX();                     /* 鱼挪走，窗口跟着跑，该屏幕点不再压着鱼 */
+    "ok"`);
+  await sleep(600);                           /* 等主循环跑几帧 syncIgnore */
+  st = JSON.parse(await E(igState));
+  check("鱼游走后原地鼠标恢复穿透（主循环校正）", st.ig === true);
+
+  /* 11) 弹窗打开 → 不穿透（弹窗要能点）；关掉 → 恢复穿透 */
+  await E(`renameBox.style.display = "block"; "ok"`);
+  await sleep(120);                           /* 等主循环跑一帧 syncIgnore */
+  st = JSON.parse(await E(igState));
+  check("改名弹窗打开 → 不穿透（弹窗可点）", st.ig === false && st.ui === true);
+  await E(`renameBox.style.display = "none"; "ok"`);
+  await E(mvEvt(gapPt));
+  st = JSON.parse(await E(igState));
+  check("弹窗关闭 → 恢复穿透", st.ig === true);
+
+  /* 12) 鼠标离窗 → 立即恢复穿透（mouseleave 兜底） */
+  await E(`document.documentElement.dispatchEvent(new MouseEvent("mouseleave")); "ok"`);
+  st = JSON.parse(await E(igState));
+  check("鼠标离窗 → 立即恢复穿透", st.ig === true);
+
+  /* 13) 回到鱼身上 → 又恢复可交互（穿透/交互双向切换） */
+  await E(mvEvt(fishPt));
+  st = JSON.parse(await E(igState));
+  check("回到鱼身上 → 恢复不穿透", st.ig === false);
 
   console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
   child.kill();

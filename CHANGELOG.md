@@ -3,6 +3,37 @@
 All notable changes to this project are documented here. Versioning follows SemVer (major.minor.patch).
 Developer: **Dudu Studio**
 
+## [1.1.15] - 2026-12-10
+
+### ⚠️ Important: keeping up with a tightened WorkBuddy cloud policy (update required — AI chat is dead without it)
+
+**This release exists for one reason: the Tencent-hosted WorkBuddy cloud tightened its policy.**
+
+- **Symptom**: starting 2026-12-08 every AI conversation fails — the chat window cannot reach a model and the brain menu cannot fetch the cloud model list. The error is neither a timeout nor an invalid key: the cloud answers `401 login_required`.
+- **Cause**: the cloud moved the `llm` capability (model listing + chat completions) from "callable with an application public key" to "**requires an authenticated user identity**". Anonymous public-key calls to `GET /.cloud/llm/models` and `POST /.cloud/chat/completions` are all rejected. This is an upstream policy change — the bundled public key has not changed by a single character since v1.1.7. The build is not broken and the key did not expire.
+- **Fix**: the pet now supports **WorkBuddy account sign-in**. Once signed in, requests carry two identities — application (bundled public key, unchanged) plus user (`Authorization: Bearer <token>`) — and the cloud lets them through.
+
+### Added (🔑 account sign-in)
+
+- A sign-in button in the top-right corner of the chat window: **🔑** when signed out, **👤** when signed in (click to sign out; hover to see the current nickname)
+- Sign-in runs through the official WorkBuddy OAuth flow (authorization code + PKCE): click 🔑 → the main process opens a dedicated sign-in window (separate `persist:dafeiyu-oauth` partition, so its session never mixes with the pet's) → the window closes itself and hands the result back when done
+- **Callback interception**: when the authorization page redirects to the callback origin, the main process grabs the URL at `will-redirect / will-navigate / did-navigate` and calls `preventDefault` — the page must never actually load, otherwise the authorization code gets consumed by the page. The captured URL goes back to the chat window, which exchanges it for a session using the PKCE verifier in its own `sessionStorage` (PKCE requires the exchange to happen in the same render process)
+- **Persistent session**: stored in `localStorage` under `workbuddy-cloud.session.*`, so a restart doesn't ask you to sign in again; signing out immediately returns to the signed-out state and updates the badge
+- **Automatic 401 fallback**: whenever the cloud rejects a request with 401 / `login_required`, the chat window drops an inline "🔑 Sign in now" button into that very message — no digging through menus. After signing in it re-fetches the model list and carries on
+- **First-run guidance**: when signed out, the first thing the chat window shows is a sign-in card (shown once, so it doesn't nag on every open)
+- **Billing**: conversation usage goes to the **signed-in user's own account**; the author's bundled quota is no longer consumed by anyone else
+
+### Changed (a single installer)
+
+- "Clean" and "bundled" builds are gone. With sign-in in place the public key only identifies the application (it consumes nobody's quota) and the signed-in account is what pays, so two builds no longer mean anything. From this version on there is one `DafeiyuPet-Setup-*.exe`
+- The custom-model channel (any OpenAI-compatible endpoint / local Ollama) **never touches the cloud**, so this tightening does not affect it at all — you can keep chatting with no WorkBuddy account
+- Version signature unified as `Copyright © 2026 Dudu Studio. All Rights Reserved.`
+
+### Verification
+
+- `build/_verify_login.js` (24 checks): signed-out badge and first-run guidance, `signInWithOAuth` URL retrieval, a real window intercepting a 302 callback, a stub network layer completing sign-in / sign-out, the inline 401 sign-in button, model-list refetch after sign-in
+- Regressions: brain menu 18/18, pixel-accurate hit testing 18/18, menu 16/16
+
 ## [1.1.14] - 2026-11-14
 
 ### Added (selectable chat brain + custom model, WorkBuddy-style picker)

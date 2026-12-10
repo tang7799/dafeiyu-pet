@@ -28,6 +28,12 @@
   #close:hover { color: #e86a5d; }
   #cfg { -webkit-app-region: no-drag; cursor: pointer; color: #6b8ca6; padding: 0 4px; font-size: 13px; line-height: 1; }
   #cfg:hover { color: #1f6fa8; }
+  #login { -webkit-app-region: no-drag; cursor: pointer; color: #6b8ca6; padding: 0 4px; font-size: 13px; line-height: 1; }
+  #login:hover { color: #1f6fa8; }
+  #login.in { color: #2f9e5f; }
+  .login-inline { margin-left: 6px; border: 1px solid #bde7cc; background: #e6f7ec; color: #2f9e5f;
+    border-radius: 7px; padding: 2px 8px; font-size: 12px; cursor: pointer; }
+  .login-inline:hover { background: #d5f0e0; }
   #acc { -webkit-app-region: no-drag; font-size: 10px; padding: 1px 6px; border-radius: 8px; font-weight: normal;
     background: #f2f4f6; color: #94a3ad; border: 1px solid #e0e6ea; }
   #acc.own { background: #e6f7ec; color: #2f9e5f; border-color: #bde7cc; }
@@ -99,6 +105,7 @@
       <span id="acc">共享额度</span>
       <span class="hint">（按住这里可拖动）</span>
     </span>
+    <span id="login" title="登录 WorkBuddy 账号">🔑</span>
     <span id="cfg" title="账号与服务配置">⚙</span>
     <span id="close">✕</span>
   </div>
@@ -121,16 +128,16 @@
   <div id="ver">大肥鱼桌宠 <span id="ver-no">v1.1.5</span> · 开发者 Dudu Studio · Copyright © 2026 Dudu Studio. All Rights Reserved.</div>
   <div id="usage" style="display:none;font-size:11px;color:#8a94a6;margin:2px 0 0;text-align:center;"></div>
 
-  <!-- 首次运行：这台电脑用谁的额度 -->
+  <!-- 首次运行：登录引导 -->
   <div id="first-box" class="modal">
     <div class="card">
-      <h3>先说明这台电脑用谁的额度</h3>
-      <p>鱼鱼的思考能力走<b>云端大模型</b>，按账号计费。程序内置了一份配置（作者的账号），不填就用它。</p>
-      <p><b>① 用自己的账号（推荐）</b><br>点「填我的配置」，把自己账号的服务地址和公钥粘进来，之后所有对话都花自己的额度，不动作者的账。</p>
-      <p><b>② 先用内置的</b><br>直接开聊，消耗记在作者账号上，用多了人家会心疼。</p>
+      <h3>先登录一下，才能开始聊天</h3>
+      <p>鱼鱼的思考能力走<b>云端大模型</b>，云端现在要求<b>登录账号后</b>才能调用，按账号计费。</p>
+      <p><b>① 登录 WorkBuddy（推荐）</b><br>点下面的按钮，会弹出登录窗口，扫码或用账号登一次就好。登录后额度记在你自己名下，下次启动免登录。</p>
+      <p><b>② 不想登录</b><br>也可以右键大肥鱼 → 设置 → 🧠 大脑 → 配置自定义模型，填任意 OpenAI 兼容接口 + 自己的 Key，就不走云端账号。</p>
       <div class="btns">
-        <button class="primary" id="first-own">填我的配置</button>
-        <button id="first-borrow">先用内置的</button>
+        <button class="primary" id="first-own">🔑 登录 WorkBuddy</button>
+        <button id="first-borrow">先看看</button>
       </div>
     </div>
   </div>
@@ -222,6 +229,135 @@ function initCloud() {
   }
 }
 initCloud();
+
+/* ---------- WorkBuddy 账号登录 ----------
+   背景：云端从 2026-12 起把 llm 能力改成「必须登录后才可用」，匿名公钥直接 401 login_required。
+   登录链路：signInWithOAuth 拿授权 URL（PKCE verifier 存在本页 sessionStorage）
+   → 主进程开窗、截获跳回 callback 域名的 URL → 回到本页 handleWorkBuddyCallback 换 session
+   → session 自动持久化（localStorage "workbuddy-cloud.session.*"），下次启动免登录。
+   注意：换 session 必须在同一个渲染进程里做，因为 PKCE verifier 在本页 sessionStorage 中。 */
+let authUser = null;              /* 登录用户信息，null = 未登录 */
+let authBusy = false;
+
+/* 回调域名：必须是内置应用已注册的域名（实测换成别的域名，中继直接 400） */
+function oauthRedirectUri() {
+  const c = myCfg || CLOUD_DEFAULT;
+  if (!c) return "";
+  try { return new URL(c.endpoint).origin + "/"; } catch (e) { return ""; }
+}
+
+function loginBtn() { return document.getElementById("login"); }
+
+function updateLoginBadge() {
+  const b = loginBtn();
+  if (!b) return;
+  if (authUser) {
+    const nm = authUser.nickname || authUser.name || authUser.email || "";
+    b.textContent = "👤";
+    b.classList.add("in");
+    b.title = "已登录" + (nm ? "：" + nm : "") + "（点一下可退出登录）";
+  } else {
+    b.textContent = "🔑";
+    b.classList.remove("in");
+    b.title = "点这里登录 WorkBuddy 账号";
+  }
+}
+
+async function refreshAuth() {
+  if (!cloud || !cloud.auth) { authUser = null; updateLoginBadge(); return null; }
+  try {
+    const s = await cloud.auth.getSession();
+    const sess = s && s.data;
+    if (!sess) { authUser = null; updateLoginBadge(); return null; }
+    let u = null;
+    try { const g = await cloud.auth.getUser(); u = (g && g.data) || null; } catch (e) { u = null; }
+    authUser = u || { name: (sess.user && (sess.user.nickname || sess.user.name)) || "已登录" };
+  } catch (e) {
+    authUser = null;
+  }
+  updateLoginBadge();
+  try { if (typeof updateAccBadge === "function") updateAccBadge(); } catch (e) { /* 脚本还没跑到那里 */ }
+  return authUser;
+}
+
+/* 弹一句提示 + 内联登录按钮（401 时用） */
+function askLogin(text) {
+  const div = addMsg("sys", text + " ");
+  const btn = document.createElement("button");
+  btn.className = "login-inline";
+  btn.textContent = "🔑 现在登录";
+  btn.addEventListener("click", () => doLogin());
+  div.appendChild(btn);
+  msgsEl.scrollTop = msgsEl.scrollHeight;
+  return div;
+}
+
+async function doLogin() {
+  if (authBusy) return { ok: false, msg: "正在登录中" };
+  if (!cloud || !cloud.auth) {
+    addMsg("sys", "AI 服务组件没加载上（检查网络后重启桌宠再试）");
+    return { ok: false, msg: "no-cloud" };
+  }
+  const redirectTo = oauthRedirectUri();
+  if (!redirectTo) { addMsg("sys", "还没有云配置，先点右上角 ⚙ 填一份"); return { ok: false, msg: "no-cfg" }; }
+
+  authBusy = true;
+  const b = loginBtn(); const old = b ? b.textContent : "";
+  if (b) { b.textContent = "…"; b.title = "正在打开登录窗口"; }
+  try {
+    const r = await cloud.auth.signInWithOAuth({ provider: "workbuddy", redirectTo });
+    if (!r || r.error || !r.data || !r.data.url) {
+      const m = (r && r.error && (r.error.message || r.error)) || "拿不到登录地址";
+      addMsg("sys", "登录没起来：" + m);
+      return { ok: false, msg: m };
+    }
+    const opened = await window.dafeiyu.oauthOpen(r.data.url, redirectTo);
+    if (!opened || !opened.ok) {
+      if (opened && opened.msg) addMsg("sys", "登录没完成：" + opened.msg);
+      return { ok: false, msg: (opened && opened.msg) || "cancelled" };
+    }
+    /* 用本地 PKCE verifier 换 session */
+    const ex = await cloud.auth.handleWorkBuddyCallback(opened.url);
+    if (!ex || ex.error) {
+      const m = (ex && ex.error && (ex.error.message || ex.error)) || "授权码换不到会话";
+      addMsg("sys", "登录校验没通过：" + m + "（再点一次 🔑 重试）");
+      return { ok: false, msg: m };
+    }
+    const u = await refreshAuth();
+    const nm = u && (u.nickname || u.name || u.email);
+    addMsg("sys", "✅ 登录成功" + (nm ? "，" + nm : "") + "！之后的对话消耗都记在你自己的账号上");
+    /* 登录后模型清单可能才拿得到，重新拉一遍 */
+    try { await initLLM(); } catch (e) {}
+    return { ok: true };
+  } catch (e) {
+    addMsg("sys", "登录过程中出错了：" + (e && e.message));
+    return { ok: false, msg: e && e.message };
+  } finally {
+    authBusy = false;
+    if (b) b.textContent = old || "🔑";
+    updateLoginBadge();
+  }
+}
+
+async function doLogout() {
+  try { if (cloud && cloud.auth) await cloud.auth.signOut(); } catch (e) { /* ignore */ }
+  authUser = null;
+  updateLoginBadge();
+  try { if (typeof updateAccBadge === "function") updateAccBadge(); } catch (e) { /* 忽略 */ }
+  addMsg("sys", "已退出登录。要聊天的话点右上角 🔑 重新登录");
+}
+
+/* 登录按钮：未登录 → 登录；已登录 → 退出 */
+function bindLoginBtn() {
+  const b = loginBtn();
+  if (!b) return;
+  b.addEventListener("click", () => { if (authUser) doLogout(); else doLogin(); });
+}
+bindLoginBtn();
+updateLoginBadge();
+
+/* 「🧠 大脑」等地方需要知道当前是否掉登录：给外部一个只读探针（验证脚本用） */
+window.__dfyAuth = { refresh: refreshAuth, login: doLogin, logout: doLogout, get user() { return authUser; } };
 
 let modelId = null, abortCtrl = null, generating = false;
 let pcEnabled = true;
@@ -571,6 +707,11 @@ async function initLLM() {
       : "AI 服务组件没加载上，检查网络后重启桌宠试试");
     return;
   }
+  /* 云端现在要求登录：没登录就先安静地更新一下徽标，等真正发消息时再提示 */
+  try {
+    const s = await cloud.auth.getSession();
+    if (!s || !s.data) { authUser = null; updateLoginBadge(); return; }
+  } catch (e) { /* 拿不到会话就当未登录，走下面的 models.list 再兜一层 */ }
   try {
     const models = await cloud.llm.models.list();
     const usable = (models || []).filter((x) => x && x.disabled !== true && x.enabled !== false);
@@ -587,7 +728,9 @@ async function initLLM() {
       if (m) modelId = m.id;
     }
   } catch (e) {
-    addMsg("sys", "模型服务连接失败，请稍后再试");
+    const msg = (e && (e.message || e.error)) || "";
+    if (/登录|login_required|401/i.test(String(msg))) askLogin("云端说这个能力要先登录才能用。");
+    else addMsg("sys", "模型服务连接失败，请稍后再试");
   }
 }
 
@@ -1165,8 +1308,14 @@ async function runTurn(userText, opts) {
 
     window.dafeiyu.chatState("idle");
   } catch (e) {
+    const raw = String((e && (e.message || e.error)) || "");
     if (e && e.name === "AbortError") {
       addMsg("sys", "（被叫停了）");
+    } else if (/登录|login_required|401/i.test(raw)) {
+      /* 云端要求登录：清掉失效会话，直接给登录入口，别让人对着“网络开小差”发懵 */
+      authUser = null; updateLoginBadge();
+      if (cloud && cloud.auth) { try { await cloud.auth.signOut(); } catch (err) {} }
+      askLogin("这次请求被云端挡回来了：要先登录 WorkBuddy 账号才能用。");
     } else {
       console.error("turn failed:", (e && e.name) + " " + (e && e.message),
         (e && e.response) ? JSON.stringify(e.response).slice(0, 300) : "");
@@ -1182,6 +1331,11 @@ async function runTurn(userText, opts) {
 
 sendBtn.addEventListener("click", () => {
   if (generating) { if (abortCtrl) abortCtrl.abort(); return; }
+  /* 自定义大脑走主人自己的接口，不需要登录；云端模型必须先登录 */
+  if (modelId !== "custom" && !authUser) {
+    askLogin("先登录 WorkBuddy 账号才能用云端模型聊天～");
+    return;
+  }
   /* 干净版：没填配置就不让发，直接引导去填（自定义大脑走主人自己的接口，不受此限） */
   if (CLOUD_CLEAN && !myCfg && modelId !== "custom") {
     addMsg("sys", "先填上自己的云配置才能聊天～填好之后，所有消耗都记在你自己的账号上。");
@@ -1330,11 +1484,17 @@ function updateAccBadge() {
     accBadge.title = "还没填自己的云配置：点右上角 ⚙ 填上才能聊天（不会用任何人的额度）";
     return;
   }
-  accBadge.textContent = myCfg ? "我的额度" : "共享额度";
-  accBadge.classList.toggle("own", !!myCfg);
+  if (!myCfg && !authUser) {
+    accBadge.textContent = "未登录";
+    accBadge.classList.remove("own");
+    accBadge.title = "还没登录：点右上角 🔑 登录 WorkBuddy 账号，登录后额度记在你自己名下";
+    return;
+  }
+  accBadge.textContent = myCfg ? "我的额度" : "已登录";
+  accBadge.classList.toggle("own", true);
   accBadge.title = myCfg
     ? "当前用你自己填的配置：" + myCfg.endpoint
-    : "当前用程序内置账号的额度（点右上角 ⚙ 换成本人的）";
+    : "已登录你自己的 WorkBuddy 账号，额度记在你名下";
 }
 updateAccBadge();
 
@@ -1422,9 +1582,18 @@ if (CLOUD_CLEAN) {
   if (ownBtn) ownBtn.textContent = "填写我的云配置";
 }
 
-/* 首次运行：还没填自己的配置 → 提示（干净版没配置就每次启动都提示，直到填上） */
-if (!myCfg && (CLOUD_CLEAN || !localStorage.getItem(CLOUD_SEEN_KEY))) {
-  firstBox.classList.add("show");
+/* 首次运行：还没登录 → 提示登录（干净版没配置就每次启动都提示，直到填上） */
+function maybeShowFirstBox() {
+  const loggedIn = !!authUser || !!myCfg;
+  if (!loggedIn && (CLOUD_CLEAN || !localStorage.getItem(CLOUD_SEEN_KEY))) {
+    firstBox.classList.add("show");
+  }
+}
+/* 登录态是异步拿的，等它落定后再决定要不要弹 */
+if (cloud) {
+  refreshAuth().then(() => { maybeShowFirstBox(); if (authUser) initLLM(); });
+} else {
+  maybeShowFirstBox();
 }
 function markSeen() {
   try { localStorage.setItem(CLOUD_SEEN_KEY, "1"); } catch (e) { /* ignore */ }
@@ -1432,13 +1601,13 @@ function markSeen() {
 document.getElementById("first-own").addEventListener("click", () => {
   markSeen();
   firstBox.classList.remove("show");
-  openCfgBox();
+  doLogin();
 });
 document.getElementById("first-borrow").addEventListener("click", () => {
   if (CLOUD_CLEAN) return;           // 干净版没有这条路（按钮也隐藏了）
   markSeen();
   firstBox.classList.remove("show");
-  addMsg("sys", "先用内置账号的额度。想换成本人的，随时点右上角 ⚙ 填配置");
+  addMsg("sys", "想聊天随时点右上角 🔑 登录 WorkBuddy");
 });
 </script>
 </body>

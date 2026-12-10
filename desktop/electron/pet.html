@@ -1980,15 +1980,42 @@ window.dafeiyu.onChatState((st) => {
   }
 });
 
-/* 透明区域点击穿透 */
+/* 透明区域点击穿透：只有鱼身像素和真 UI（菜单/弹窗）拦截鼠标。
+   旧实现按 e.target 判定，但 #pet 是整个动画框矩形（比鱼身大得多），
+   框内透明区也拦截点击，挡住底下应用的输入框。
+   现在统一按像素 hitTest 判定，并在主循环每帧校正——鱼从静止鼠标
+   底下走开时没有 mousemove 事件，必须由循环补上。 */
 let ignoring = false;
 function setIgnore(v) {
   if (v !== ignoring) { ignoring = v; window.dafeiyu.ignoreMouse(v, { forward: true }); }
 }
+function anyUiOpen() {
+  return !!menuMode
+    || renameBox.style.display === "block"
+    || aboutBox.style.display === "block"
+    || customBox.style.display === "block";
+}
+function syncIgnore(sx, sy) {
+  if (S.dragging || anyUiOpen()) { setIgnore(false); return; }
+  if (sx < 0) { setIgnore(true); return; }              /* 鼠标还没进过窗口：穿透 */
+  setIgnore(!nearFishScreen(sx, sy));                   /* 压在鱼身上才拦截，其余穿透 */
+}
 window.addEventListener("mousemove", (e) => {
+  lastMouse.cx = e.clientX; lastMouse.cy = e.clientY; lastMouse.sx = e.screenX; lastMouse.sy = e.screenY;
   if (S.dragging) { setIgnore(false); return; }
-  const overUI = e.target !== document.body && e.target !== document.documentElement;
-  setIgnore(!overUI);
+  const t = e.target;
+  /* 背景层（body/html/window）→ 按像素判定；真 UI（菜单/弹窗等）保持可点。
+     #pet 矩形不算 UI：它比鱼身大得多，框内透明区必须放行给底下的应用 */
+  const isBg = t === document.body || t === document.documentElement || t === window || t === document;
+  if (!isBg && !pet.contains(t)) { setIgnore(false); return; }
+  syncIgnore(e.screenX, e.screenY);
+});
+/* 鼠标离窗 / 窗口失焦：立刻恢复穿透，透明窗口不能再拦住别的应用 */
+document.documentElement.addEventListener("mouseleave", () => {
+  if (!S.dragging && !anyUiOpen()) setIgnore(true);
+});
+window.addEventListener("blur", () => {
+  if (!S.dragging && !anyUiOpen()) setIgnore(true);
 });
 
 /* 物理与窗口同步 */
@@ -2118,6 +2145,7 @@ function loop() {
     window.dafeiyu.move(win.x, win.y);        /* 贴边时窗口位置由 updatePerch 负责 */
   }
   refreshCursor();                            /* 鱼在静止鼠标底下移动：小手显隐每帧校正 */
+  syncIgnore(lastMouse.sx, lastMouse.sy);     /* 穿透状态每帧校正：鱼走开/走回来、窗口挪动都要跟着变 */
 
   requestAnimationFrame(loop);
 }

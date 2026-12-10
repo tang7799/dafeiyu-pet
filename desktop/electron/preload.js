@@ -61,4 +61,7 @@ contextBridge.exposeInMainWorld("dafeiyu", {
     ipcRenderer.on("dafeiyu-custom-chunk", h);
     return () => ipcRenderer.removeListener("dafeiyu-custom-chunk", h);
   },
+  /* WorkBuddy 账号登录：主进程开窗 → 截获回调 URL → 回给渲染层换会话 */
+  oauthOpen: (url, redirectTo) => ipcRenderer.invoke("dafeiyu-oauth-open", { url, redirectTo }),
+  oauthCancel: () => ipcRenderer.send("dafeiyu-oauth-cancel"),
 });

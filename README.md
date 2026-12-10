@@ -6,7 +6,7 @@
 
 A chubby blue whale-girl who lives on your Windows desktop and eats rice.
 
-`v1.1.14` · Electron 45 · Windows x64 · Developer **Dudu Studio**
+`v1.1.15` · Electron 45 · Windows x64 · Developer **Dudu Studio**
 
 > 🇨🇳 中文文档：[AtomGit mirror](https://atomgit.com/jettyjoy/dafeiyu-pet)
 
@@ -15,6 +15,8 @@ A chubby blue whale-girl who lives on your Windows desktop and eats rice.
 ---
 
 A DeepSeek "Big Fat Fish" (dsh-pet) style desktop pet: a transparent always-on-top window with an official-style chibi whale-girl driven by webm animations. She strolls around, sleeps, slacks off, and lets you drag and toss her around. Hook her up to AI and she can also **chat with you, operate your computer, draw pictures and make videos, write code, watch Bilibili videos and summarize them, and even surf the web on her own**.
+
+> ⚠️ **Required reading for v1.1.15**: the WorkBuddy cloud tightened model access on 2026-12-08 so that calling the `llm` capability now **requires a signed-in user identity**; anonymous public-key calls all return `401 login_required` — that is the real reason behind "model connection failed" and the empty brain menu. This release adds **🔑 WorkBuddy account sign-in** (top-right of the chat window): sign in once and chat works again, the session is remembered, and usage is billed to your own account. See the [CHANGELOG](CHANGELOG.md).
 
 <div align="center">
 <table>
@@ -41,10 +43,11 @@ A DeepSeek "Big Fat Fish" (dsh-pet) style desktop pet: a transparent always-on-t
 
 ### 💬 AI chat window
 - Streaming replies, animated mouth while talking, stop mid-generation, clear conversation, local history persistence
+- **🔑 WorkBuddy account sign-in** (new in v1.1.15 — **mandatory after the cloud tightened access**): click 🔑 in the top-right corner of the chat window. Signed-in requests carry both identities (application public key + user token), which is what gets past the cloud's `login_required` check; the session persists across restarts and usage is billed to the signed-in account
 - Dedicated whale-girl persona (soft and cuddly, calls tokens "rice bowls"), natural spoken-style constraints (no Markdown / emojis / role-play brackets)
 - Tool calling: the fish can invoke all the "computer control" tools below while chatting
 - **🧠 Brain picker** (new in v1.1.14): right-click the fish → Settings → Brain — a WorkBuddy-style model selector with quick presets (Auto / Fast / Balanced / Max) plus a scrollable list of all 37 cloud models, each row showing its credit multiplier (`0.69x` style), a green "limited-time free" tag for zero-cost models, and a ✓ on the current one. Switching takes effect instantly, no chat-window restart needed
-- **✏️ Custom model** (new in v1.1.14): connect any OpenAI-compatible endpoint — DeepSeek, Zhipu, Tongyi, SiliconFlow, Volcengine Ark, self-hosted relays, or a local Ollama. Just fill in base URL + API key + model ID; requests are relayed by the main process so browser CORS never gets in the way. The clean build can chat through this route even without any cloud configuration
+- **✏️ Custom model** (new in v1.1.14): connect any OpenAI-compatible endpoint — DeepSeek, Zhipu, Tongyi, SiliconFlow, Volcengine Ark, self-hosted relays, or a local Ollama. Just fill in base URL + API key + model ID; requests are relayed by the main process so browser CORS never gets in the way. This route never touches the cloud, so neither the tightened policy nor sign-in affects it
 - **Send images** (new in v1.1.11): 📎 button / Ctrl+V paste / drag-and-drop into the chat window — the model can actually "see" the picture, and it is stored in the art gallery for the drawing tools to reference
 - **Daily usage meter** (new in v1.1.11): today's conversation count and input / output tokens shown at the bottom of the chat window
 
@@ -80,21 +83,30 @@ Turn on the "Autonomous Surfing" switch and the fish will browse Bilibili on her
 
 ## 🚀 Quick start
 
-1. After installing, right-click the fish on your desktop: **💬 AI Chat** opens the chat window and you'll get a reply to your very first message
+1. After installing, right-click the fish on your desktop: **💬 AI Chat** opens the chat window — click **🔑** in the top-right corner and sign in with your WorkBuddy account (required since the cloud tightened access), then your very first message gets a reply
 2. Give her jobs in plain words: `draw a whale-girl in the snow`, `summarize this Bilibili video BV1xxx`, `write a script to organize my Downloads folder`, `remind me to drink water at 9 every morning`
 3. Explore the right-click menu: 🎬 play animations (25 clips), 🍚 feed, ⚙️ Settings (color themes / auto-start / hover mode / pomodoro / water reminders / brain picker…)
 
 ## 🔑 AI capabilities & API key setup
 
-Every AI feature needs a "brain". The clean build ships with no built-in account — pick one of the three routes below:
+Every AI feature needs a "brain". Pick whichever route below fits you — **they don't conflict**.
 
-### Route A: WorkBuddy cloud configuration (recommended — one key unlocks all 37 cloud models)
+### Route A: WorkBuddy account sign-in (recommended — one sign-in unlocks all 37 cloud models)
 
-1. Register / log in to the WorkBuddy cloud service and get your own **service address + public key** (starts with `wbpk_`)
-2. Open the chat window, click the **⚙** button in the top-right corner, paste them in and save — you can chat right away
-3. Cloud models route through `auto` automatically; you can also right-click the fish → Settings → **🧠 Brain** and pick your own (GLM-5.3 / DeepSeek / Kimi / MiniMax etc., free tiers included) — switching takes effect instantly
+> Since 2026-12-08 the cloud requires a signed-in user identity for model access. **This is the only route that still works against the cloud models out of the box.**
+
+1. Right-click the fish → **💬 AI Chat**, then click **🔑** in the top-right corner
+2. Sign in and authorize with your WorkBuddy account in the window that pops up; it closes by itself when done
+3. The badge turns into **👤**, which means you're signed in — talk and she replies. You can also right-click the fish → Settings → **🧠 Brain** to pick a model yourself (Auto / Fast / Balanced / Max, or any of the 37 models such as GLM-5.3 / DeepSeek / Kimi / MiniMax, free tiers included); switching takes effect instantly
+4. The session is saved automatically — **no need to sign in again after a restart**. Click **👤** any time to sign out
+
+- Prerequisite: you are running an official release build (it carries the application public key, which only identifies the app and consumes nobody's quota); **conversation usage is billed to the account you signed in with**
+- If a request is ever rejected by the cloud (`401 / login_required`), the chat window posts an inline "🔑 Sign in now" button right in that message — one click and you're back
+- **You do not need to apply for a key of your own, and you should not paste anyone else's public key into the chat window** — it would only spend their quota, and the cloud would still demand a sign-in
 
 ### Route B: Custom model (your own API key, no WorkBuddy needed)
+
+> The tightened policy doesn't affect this route: requests go straight from the pet's main process to the endpoint you configure, with no cloud account involved — **you can chat without any WorkBuddy account**.
 
 1. Right-click the fish → ⚙️ Settings → **🧠 Brain** → **✏️ Configure custom model** at the bottom
 2. Fill in four fields:
@@ -112,18 +124,18 @@ Every AI feature needs a "brain". The clean build ships with no built-in account
 3. To switch platforms: `use Tongyi Wanxiang for drawing, key is sk-xxx` (Tongyi / SiliconFlow / Volcengine Ark / custom endpoints supported, see the feature list above)
 4. Configuration is stored in `~/.workbuddy/dafeiyu-art.json`; to move to another computer, just copy the brain / art JSON files over
 
-> The three routes don't conflict: use only A, or combine B + C (chat with your own DeepSeek key while drawing/video run on Zhipu's free tier).
+> Typical combination: **Route A (sign-in) + Route C (drawing/video keys)** is the least effort; to stay completely off the cloud, use **B + C**.
 
 ## 📦 Installation
 
-1. Download **`DafeiyuPet-Clean-Setup-1.1.14.exe`** (~132 MB) from [Releases · v1.1.14](https://github.com/tang7799/dafeiyu-pet/releases/tag/v1.1.14)
-   - Direct link: [releases/download/v1.1.14/DafeiyuPet-Clean-Setup-1.1.14.exe](https://github.com/tang7799/dafeiyu-pet/releases/download/v1.1.14/DafeiyuPet-Clean-Setup-1.1.14.exe)
+1. Download **`DafeiyuPet-Setup-1.1.15.exe`** (~132 MB) from [Releases · v1.1.15](https://github.com/tang7799/dafeiyu-pet/releases/tag/v1.1.15)
+   - Direct link: [releases/download/v1.1.15/DafeiyuPet-Setup-1.1.15.exe](https://github.com/tang7799/dafeiyu-pet/releases/download/v1.1.15/DafeiyuPet-Setup-1.1.15.exe)
    - Mirror: [AtomGit jettyjoy/dafeiyu-pet](https://atomgit.com/jettyjoy/dafeiyu-pet)
 2. Run the NSIS installer (choose the install directory; auto-start on boot is enabled by default and can be turned off in the pet's settings)
-3. Launch it and right-click the fish that appears on your desktop — follow "Quick start" above, and set up AI via one of the three routes in "API key setup"
+3. Launch it and right-click the fish that appears on your desktop — follow "Quick start" above, then click **🔑** in the chat window and sign in once
 
-> **Clean vs bundled build**: the clean build ships without any cloud account configuration — set up AI via one of the three routes above (the custom-model route doesn't even need a WorkBuddy key). The bundled build contains the developer's own configuration and is not distributed.
-> Requirements: Windows 10 / 11 x64. Installer sha256: `5ba54b528c27f48da75b16952abca93360fde6e92e1f9a5c6376c194ac860191`
+> **About builds**: starting with v1.1.15 there is a single installer — no more separate "clean" and "bundled" builds. After the cloud tightened access, the public key only identifies the application while the signed-in account is what gets billed, so splitting builds no longer means anything. No WorkBuddy account? You can still chat: use Route B and plug in your own key.
+> Requirements: Windows 10 / 11 x64. Installer sha256: `bc13c870f343dc526f9c4d992340f33a386c87124fdae35dc29b981fbb75c526`
 
 ## 🛠 Local development
 
@@ -148,6 +160,7 @@ node build/_verify_art.js        # Creation Studio drawing / video channels (18 
 node build/_verify_providers.js  # drawing platform registry (34 checks, local mock)
 node build/_verify_brain.js      # brain switching (14 checks, incl. real cloud call)
 node build/_verify_brainui.js    # brain menu rework + custom model (18 checks, local mock SSE)
+node build/_verify_login.js      # WorkBuddy account sign-in / 401 fallback (24 checks)
 node build/verify-clean.js       # clean-build leak audit
 ```
 
@@ -171,7 +184,7 @@ desktop/electron/
 
 ## 📜 Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) (complete history from v1.0.0 to v1.1.14). Chinese docs mirror: [AtomGit jettyjoy/dafeiyu-pet](https://atomgit.com/jettyjoy/dafeiyu-pet).
+See [CHANGELOG.md](CHANGELOG.md) (complete history from v1.0.0 to v1.1.15). Chinese docs mirror: [AtomGit jettyjoy/dafeiyu-pet](https://atomgit.com/jettyjoy/dafeiyu-pet).
 
 ## ⚠️ Notes & credits
 

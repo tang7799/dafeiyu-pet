@@ -1,6 +1,6 @@
 {
   "name": "dafeiyu-desktop-pet",
-  "version": "1.1.14",
+  "version": "1.1.15",
   "description": "大肥鱼桌宠 · Windows 桌面宠物（Electron 透明置顶窗口）",
   "author": "Dudu Studio",
   "main": "main.js",
@@ -12,7 +12,7 @@
   "build": {
     "appId": "com.dafeiyu.desktop-pet",
     "productName": "DafeiyuPet",
-    "copyright": "Copyright © 2026 Dudu Studio. All rights reserved.",
+    "copyright": "Copyright © 2026 Dudu Studio. All Rights Reserved.",
     "directories": {
       "output": "dist",
       "buildResources": "build"

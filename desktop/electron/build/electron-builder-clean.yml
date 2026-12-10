@@ -2,7 +2,7 @@
 # 差异点：不同 appId / productName / 输出目录 / 快捷方式名，可与原版共存
 appId: com.dafeiyu.desktop-pet.clean
 productName: DafeiyuPetClean
-copyright: Copyright © 2026 Dudu Studio. All rights reserved.
+copyright: Copyright © 2026 Dudu Studio. All Rights Reserved.
 directories:
   output: dist-clean
   buildResources: build
