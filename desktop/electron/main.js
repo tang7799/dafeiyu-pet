@@ -1,6 +1,6 @@
 // 大肥鱼桌宠 · Electron 主进程
 // 透明无边框置顶窗口 + 监听 WorkBuddy 技能写入的状态文件
-const { app, BrowserWindow, ipcMain, screen, powerMonitor } = require("electron");
+const { app, BrowserWindow, ipcMain, screen, powerMonitor, dialog } = require("electron");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
@@ -393,28 +393,114 @@ ipcMain.on("dafeiyu-open-chat", () => createChatWindow());
 // 截获跳回 callback 域名的那一次导航（不能让页面真加载，否则授权码会被页面消耗掉），
 // 把完整回调 URL 原样交回渲染层，由 cloud.auth.handleWorkBuddyCallback 用本地 PKCE 换会话。
 let oauthWin = null;
-function attachOAuthCapture(bw, cbOrigin, finish) {
-  const onNav = (u) => {
+
+/* 登录链路埋点：只记时间点、参数名和值的前 8 位，不落完整 code/state */
+function maskUrl(u) {
+  try {
+    const x = new URL(String(u));
+    ["code", "state", "code_verifier", "code_challenge"].forEach((k) => {
+      const v = x.searchParams.get(k);
+      if (v) x.searchParams.set(k, v.slice(0, 8) + "…len" + v.length);
+    });
+    return x.toString();
+  } catch (e) { return String(u).slice(0, 200); }
+}
+ipcMain.on("dafeiyu-login-trace", (_e, stage, data) => {
+  try { log("LOGIN[" + stage + "]", typeof data === "string" ? data : JSON.stringify(data || {})); } catch (e) {}
+});
+
+/* 回调域名判定：必须是「同 origin」且后面紧跟 / ? # 或结尾，
+   防止 app.workbuddy.host.evil.com 这类前缀相同但不同域的情况 */
+function isCallbackUrl(u, cbOrigin) {
+  if (!u || typeof u !== "string" || !cbOrigin) return false;
+  if (!u.startsWith(cbOrigin)) return false;
+  const rest = u.slice(cbOrigin.length);
+  return rest === "" || rest[0] === "/" || rest[0] === "?" || rest[0] === "#";
+}
+
+function attachOAuthCapture(bw, cbOrigin, finish, label) {
+  const t0 = Date.now();
+  const tag = label || "main";
+  const onNav = (u, evt, stoppable) => {
     if (!u || typeof u !== "string") return false;
-    if (u.startsWith(cbOrigin)) { finish({ ok: true, url: u }); return true; }
+    log("oauth nav[" + tag + "/" + evt + "] +" + (Date.now() - t0) + "ms " + maskUrl(u));
+    if (!isCallbackUrl(u, cbOrigin)) return false;
+    if (stoppable) {
+      /* 先拦下导航再关窗：让 Chromium 不发这个请求，避免网关先把 code/state 消费掉 */
+      finish({ ok: true, url: u, via: evt });
+      return true;
+    }
+    /* did-navigate：页面已经真的加载了（拦不住），仍然算拿到回调，但标记出来 */
+    log("oauth callback 已真实加载（未被拦截）: " + tag + "/" + evt);
+    finish({ ok: true, url: u, via: evt, loaded: true });
     return false;
   };
-  bw.webContents.on("will-redirect", (ev, u) => { if (onNav(u)) ev.preventDefault(); });
-  bw.webContents.on("will-navigate", (ev, u) => { if (onNav(u)) ev.preventDefault(); });
-  bw.webContents.on("did-navigate", (_e, u) => onNav(u));
-  bw.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/i.test(url)) { try { bw.loadURL(url); } catch (e) {} }
-    return { action: "deny" };
+  bw.webContents.on("will-redirect", (ev, u) => { if (onNav(u, "will-redirect", true)) ev.preventDefault(); });
+  bw.webContents.on("will-navigate", (ev, u) => { if (onNav(u, "will-navigate", true)) ev.preventDefault(); });
+  bw.webContents.on("did-navigate", (_e, u) => onNav(u, "did-navigate", false));
+  /* 子框架导航也要看一眼：有的中继把跳转放在 iframe 里 */
+  try {
+    bw.webContents.on("will-frame-navigate", (e) => {
+      if (e && e.url) onNav(e.url, "will-frame-navigate", false);
+    });
+  } catch (e) { /* Electron 版本不支持就算了 */ }
+  bw.webContents.on("did-start-navigation", (_e, u, _ip, isMain) => {
+    if (isMain) log("oauth start[" + tag + "] +" + (Date.now() - t0) + "ms " + maskUrl(u));
   });
-  bw.webContents.on("did-create-window", (child) => attachOAuthCapture(child, cbOrigin, finish));
+  bw.webContents.on("did-fail-load", (_e, code, desc, u) => {
+    log("oauth fail[" + tag + "] " + code + " " + desc + " " + maskUrl(u));
+  });
+  bw.webContents.on("page-title-updated", (_e, title) => {
+    log("oauth title[" + tag + "] " + String(title).slice(0, 60));
+  });
+  /* 关键修复：以前这里把 popup 的 URL loadURL 到主窗口，login 页只要调一次
+     window.open（埋点、"其他登录方式"、扫码后回跳），扫码页就被顶掉了 ——
+     用户看到的就是「弹出来闪一下就没了」。现在放行成独立子窗口。 */
+  bw.webContents.setWindowOpenHandler(({ url }) => {
+    log("oauth popup[" + tag + "] " + maskUrl(url));
+    if (!/^https?:/i.test(url)) return { action: "deny" };
+    return {
+      action: "allow",
+      overrideBrowserWindowOptions: {
+        width: 460, height: 700, autoHideMenuBar: true,
+        webPreferences: { nodeIntegration: false, contextIsolation: true },
+      },
+    };
+  });
+  bw.webContents.on("did-create-window", (child) => attachOAuthCapture(child, cbOrigin, finish, tag + "-popup"));
+}
+
+const OAUTH_PARTITION = "persist:dafeiyu-oauth";
+
+/* 看一眼登录分区里有没有 workbuddy 系的 cookie：
+   有 = 上次登录过，登录页会「秒过」（用户看到的就是一闪就没了）；没有 = 要真扫码 */
+async function oauthCookieStats() {
+  try {
+    const ses = require("electron").session.fromPartition(OAUTH_PARTITION);
+    const all = await ses.cookies.get({});
+    const wb = all.filter((c) => /workbuddy|\.cn$/i.test(c.domain || ""));
+    const names = {};
+    wb.forEach((c) => { names[c.name] = (names[c.name] || 0) + 1; });
+    return { total: all.length, wb: wb.length, names };
+  } catch (e) { return { error: (e && e.message) || String(e) }; }
 }
 
 ipcMain.handle("dafeiyu-oauth-open", async (_e, payload) => {
-  const { url, redirectTo } = payload || {};
+  const { url, redirectTo, fresh } = payload || {};
   if (!url || typeof url !== "string" || !/^https?:\/\//i.test(url)) return { ok: false, msg: "登录地址无效" };
   let cbOrigin = "";
   try { cbOrigin = new URL(String(redirectTo)).origin; } catch (e) { return { ok: false, msg: "回调地址无效" }; }
   if (oauthWin && !oauthWin.isDestroyed()) { try { oauthWin.close(); } catch (e) {} oauthWin = null; }
+
+  /* fresh=true：用户要求「重新登录」，清掉分区里的登录态，强制回到扫码页 */
+  if (fresh) {
+    try {
+      const ses = require("electron").session.fromPartition(OAUTH_PARTITION);
+      await ses.clearStorageData({ storages: ["cookies", "localstorage", "indexdb", "serviceworkers", "cachestorage"] });
+      log("oauth partition cleared (fresh login)");
+    } catch (e) { log("oauth partition clear failed: " + ((e && e.message) || e)); }
+  }
+  log("oauth open, cookie stats " + JSON.stringify(await oauthCookieStats()));
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -427,23 +513,133 @@ ipcMain.handle("dafeiyu-oauth-open", async (_e, payload) => {
     };
     try {
       oauthWin = new BrowserWindow({
-        width: 460, height: 700, title: "登录 WorkBuddy",
+        width: 480, height: 720, title: "登录 WorkBuddy（扫码后自动关闭）",
         autoHideMenuBar: true, show: true, backgroundColor: "#ffffff",
-        webPreferences: { nodeIntegration: false, contextIsolation: true, partition: "persist:dafeiyu-oauth" },
+        webPreferences: { nodeIntegration: false, contextIsolation: true, partition: OAUTH_PARTITION },
       });
     } catch (e) {
       return finish({ ok: false, msg: "打不开登录窗口：" + (e && e.message) });
     }
-    attachOAuthCapture(oauthWin, cbOrigin, finish);
+    /* 任何导航都把标题改掉，用户一眼能看出「窗口还活着、在跳转」 */
+    try { oauthWin.webContents.on("page-title-updated", (ev) => { ev.preventDefault(); }); } catch (e) {}
+    attachOAuthCapture(oauthWin, cbOrigin, finish, "main");
     oauthWin.on("closed", () => { if (!settled) { settled = true; oauthWin = null; resolve({ ok: false, msg: "登录窗口被关掉了" }); } });
     oauthWin.loadURL(url).catch((e) => finish({ ok: false, msg: (e && e.message) || "登录页加载失败" }));
     setTimeout(() => finish({ ok: false, msg: "登录超时（5 分钟没完成）" }), 5 * 60 * 1000);
   });
 });
 
+/* 用系统默认浏览器打开（窗口方式出问题时的人肉兜底） */
+ipcMain.handle("dafeiyu-open-external", async (_e, url) => {
+  try {
+    if (!url || typeof url !== "string" || !/^https?:\/\//i.test(url)) return { ok: false, msg: "地址无效" };
+    await require("electron").shell.openExternal(url);
+    log("open external: " + maskUrl(url));
+    return { ok: true };
+  } catch (e) { return { ok: false, msg: (e && e.message) || String(e) }; }
+});
+
+/* 剪贴板：浏览器回调链接自动抓取。放主进程读，是因为渲染层 navigator.clipboard 在窗口失焦/未授权时会直接拒绝。
+   注意：新版 Electron 的 clipboard.readText()/writeText() 会返回 Promise，同步/异步两种形态都要兼容 */
+async function clipGetText() {
+  const v = require("electron").clipboard.readText();
+  return (v && typeof v.then === "function") ? await v : v;
+}
+async function clipSetText(s) {
+  const v = require("electron").clipboard.writeText(String(s == null ? "" : s));
+  if (v && typeof v.then === "function") await v;
+}
+
+ipcMain.handle("dafeiyu-clipboard-read", async () => {
+  try { return { ok: true, text: String((await clipGetText()) || "") }; }
+  catch (e) { return { ok: false, text: "" }; }
+});
+
+ipcMain.handle("dafeiyu-clipboard-write", async (_e, text) => {
+  try { await clipSetText(text); return { ok: true }; }
+  catch (e) { return { ok: false }; }
+});
+
 ipcMain.on("dafeiyu-oauth-cancel", () => {
   try { if (oauthWin && !oauthWin.isDestroyed()) oauthWin.close(); } catch (e) {}
   oauthWin = null;
+});
+
+/* ---- 登录态迁移：把 session 原样搬去另一台电脑，避免触发一次新登录 ---- */
+function senderWin(e) {
+  try { return (e && e.sender && BrowserWindow.fromWebContents(e.sender)) || win || null; } catch (err) { return null; }
+}
+
+ipcMain.handle("dafeiyu-session-export", async (e, blob) => {
+  try {
+    if (typeof blob !== "string" || !blob) return { ok: false, msg: "本机没有可导出的登录态" };
+    const w = senderWin(e);
+    const r = await dialog.showSaveDialog(w, {
+      title: "导出登录态（可拷贝到另一台电脑导入）",
+      defaultPath: path.join(app.getPath("documents"), `dafeiyu-login-${Date.now()}.json`),
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    await fs.promises.writeFile(r.filePath, blob, "utf8");
+    log("session exported ->", r.filePath, blob.length + " chars");
+    return { ok: true, path: r.filePath, size: blob.length };
+  } catch (err) {
+    return { ok: false, msg: "导出失败：" + ((err && err.message) || err) };
+  }
+});
+
+ipcMain.handle("dafeiyu-session-import", async (e) => {
+  try {
+    const w = senderWin(e);
+    const r = await dialog.showOpenDialog(w, {
+      title: "导入登录态",
+      properties: ["openFile"],
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return { ok: false, canceled: true };
+    const txt = await fs.promises.readFile(r.filePaths[0], "utf8");
+    log("session imported <-", r.filePaths[0], txt.length + " chars");
+    return { ok: true, data: txt, path: r.filePaths[0] };
+  } catch (err) {
+    return { ok: false, msg: "读取失败：" + ((err && err.message) || err) };
+  }
+});
+
+/* 登录诊断结果落盘：只存长度/布尔/时间，不存令牌本身 */
+ipcMain.handle("dafeiyu-diag-save", async (_e, obj) => {
+  try {
+    const f = path.join(os.homedir(), ".workbuddy", "dafeiyu-auth-diag.json");
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, typeof obj === "string" ? obj : JSON.stringify(obj, null, 2), "utf8");
+    log("auth diag saved", f);
+    return { ok: true, path: f };
+  } catch (err) {
+    return { ok: false, msg: "写诊断文件失败：" + ((err && err.message) || err) };
+  }
+});
+
+/* 退出登录前问一句：只退本机，还是把这台之外也一起退掉 */
+ipcMain.handle("dafeiyu-logout-ask", async (e) => {
+  try {
+    const w = senderWin(e);
+    const r = await dialog.showMessageBox(w, {
+      type: "question",
+      title: "退出登录",
+      message: "要退出哪一边？",
+      detail:
+        "仅本机退出：只清这台电脑的登录态，其他电脑仍保持登录（推荐，换机/共用电脑时用）。\n\n" +
+        "退出所有设备：通知云端吊销该账号的全部会话，其他电脑也会立即掉线（电脑丢了/怀疑被盗号时用）。",
+      buttons: ["仅本机退出", "退出所有设备", "取消"],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true,
+    });
+    if (r.response === 0) return { action: "local" };
+    if (r.response === 1) return { action: "all" };
+    return { action: "cancel" };
+  } catch (err) {
+    return { action: "cancel", msg: String((err && err.message) || err) };
+  }
 });
 
 // 聊天窗口 → 桌宠：AI 思考/空闲状态联动
@@ -706,7 +902,32 @@ ipcMain.handle("dafeiyu-comment-perm", (_e, on) => {
   return surf.setCommentPerm({ on: !!on });
 });
 
+/* 云端会校验请求头 Origin：必须是应用注册域名（endpoint 的 origin）。
+   chat.html 是 file:// 页面，Chromium 发出的请求带不上合法 Origin（null / 缺失）：
+   · POST /.cloud/auth/v1/login-workbuddy 缺 Origin → 400「the state parameter is invalid...」
+   · 拿到 token 后马上 GET /.cloud/auth/v1/user/me 缺 Origin → 401「the session is invalid,
+     expired or issued for another client」→ SDK 判定凭证被拒，直接把刚登录好的会话从
+     localStorage 清掉（于是界面闪现「登录成功」后马上又要求登录）。
+   这里在默认会话（聊天窗口）里给所有 /.cloud/ 请求补上该请求自身 origin 的 Origin。 */
+function installLoginOriginFix() {
+  try {
+    const ses = require("electron").session.defaultSession;
+    ses.webRequest.onBeforeSendHeaders({ urls: ["<all_urls>"] }, (details, callback) => {
+      const h = details.requestHeaders || {};
+      try {
+        const u = new URL(details.url);
+        if (u.pathname.indexOf("/.cloud/") === 0) {
+          for (const k of Object.keys(h)) { if (k.toLowerCase() === "origin") delete h[k]; }
+          h["Origin"] = u.origin;
+        }
+      } catch (e) { /* ignore */ }
+      callback({ requestHeaders: h });
+    });
+  } catch (e) { log("installLoginOriginFix failed: " + ((e && e.message) || e)); }
+}
+
 app.whenReady().then(() => {
+  installLoginOriginFix();
   log("=== " + APP_INFO.name + " v" + APP_INFO.version + " | 开发者 " + APP_INFO.developer + " | " + APP_INFO.copyright + " ===");
   log("app ready, electron", process.versions.electron, "node", process.versions.node);
   try {

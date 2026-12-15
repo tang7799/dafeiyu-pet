@@ -55,6 +55,12 @@
   .card button.primary { background: linear-gradient(135deg,#5db3ea,#3e97d6); border-color: transparent; color: #fff; }
   .card button:hover { filter: brightness(1.03); }
   .card .err { color: #c05a4d; font-size: 10.5px; margin-top: 6px; min-height: 13px; }
+  .card p.ok { background: #eefaf2; border: 1px solid #cdebd9; border-radius: 8px; padding: 6px 8px; color: #2f7d55; }
+  .card p.ok b { color: #23714a; }
+  .card .auto-tag { color: #2f9e5f; font-size: 10px; margin-left: 6px; font-weight: normal; }
+  .card .btns.three button { font-size: 11.5px; padding: 6px 2px; }
+  .card .split { border-top: 1px solid #dfeaf3; margin: 12px 0 8px; }
+  .card p.mini { font-size: 10.5px; color: #7d8fa0; line-height: 1.6; margin-bottom: 0; }
   #msgs { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; user-select: text; }
   .msg { max-width: 84%; padding: 7px 10px; border-radius: 11px; font-size: 12.5px; line-height: 1.5; word-break: break-word; white-space: pre-wrap; }
   .msg.user { align-self: flex-end; background: #5db3ea; color: #fff; border-bottom-right-radius: 3px; }
@@ -159,6 +165,39 @@
       </div>
       <div class="btns">
         <button id="cfg-cancel">取消</button>
+      </div>
+      <div class="split"></div>
+      <p class="mini">登录窗口如果一闪就没了、或者报「state 已过期／已被使用」，用下面的方式换条路登录：<b>重新登录</b>会清掉本机登录缓存强制回到扫码页；<b>浏览器登录</b>会打开系统浏览器，走完后把地址栏链接粘贴回来即可。</p>
+      <div class="btns">
+        <button id="cfg-login-fresh">重新登录（清缓存扫码）</button>
+        <button id="cfg-login-browser">浏览器登录</button>
+      </div>
+      <div class="split"></div>
+      <p class="mini">换电脑时用这里的「导出 / 导入登录态」：把本机已登录的会话搬到新电脑，就不必在新电脑上重新登录一次。<b>搬家不会踢掉旧设备</b>，而重新登录有可能把旧的顶下线。</p>
+      <div class="btns">
+        <button id="cfg-export-login">导出登录态</button>
+        <button id="cfg-import-login">导入登录态</button>
+      </div>
+      <div class="btns">
+        <button id="cfg-diag-login">登录诊断（排查续期/多设备）</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 浏览器登录后抓取回调链接（剪贴板自动读取，免手动粘贴） -->
+  <div id="paste-box" class="modal">
+    <div class="card">
+      <h3>完成登录（浏览器已打开）</h3>
+      <p class="ok">浏览器显示「<b>链接不完整</b>」是<b>正常</b>的：授权其实已经通过，只是平台兜底页不认识这串参数。<b>别关掉它</b>。</p>
+      <p>在那页按 <b>Ctrl+A</b> 再 <b>Ctrl+C</b> 复制地址栏 —— 这个窗口会自动读剪贴板接着登录，<b>不用你回来粘</b>。</p>
+      <p>没看到扫码界面也正常：浏览器里已有 WorkBuddy 登录态，中继直接放行到了回调页。想换账号扫码，用 ⚙ →「重新登录（清缓存扫码）」。</p>
+      <label>回调链接<span class="auto-tag" id="paste-auto"></span></label>
+      <input id="paste-url" placeholder="https://dafeiyu-pet-44081.app.workbuddy.host/?provider=workbuddy&code=...&state=..." spellcheck="false">
+      <div class="err" id="paste-err"></div>
+      <div class="btns three">
+        <button id="paste-clip">📋 读剪贴板</button>
+        <button class="primary" id="paste-ok">完成登录</button>
+        <button id="paste-cancel">取消</button>
       </div>
     </div>
   </div>
@@ -280,6 +319,61 @@ async function refreshAuth() {
   return authUser;
 }
 
+/* ---------- token 过期 / 掉登录的自愈 ----------
+   云端 session 是 access token（短，约 1 小时）+ refresh token（长）两段式：
+   · SDK 在每次请求前会 ensure()，剩余不足 90 秒就自动用 refresh token 换新的 —— 正常用不会有感觉
+   · 但 SDK 只在"即将过期"时刷新，真被服务端判过期（时钟偏差 / 服务端提前失效）会直接抛 401；
+     旧的 catch 里我们直接 signOut，把还能用的 refresh token 一起销毁了，用户被迫重新扫码
+   现在的顺序：401 → 先静默 refreshSession → 成功就重试一次 → 仍失败才清会话、给登录按钮 */
+function isAuthErr(e) {
+  if (!e) return false;
+  const st = e.status || e.statusCode || (e.response && e.response.status);
+  const code = (e.code || "") + " " + (e.type || "");
+  const msg = String(e.message || e.error || "");
+  if (st === 401 || st === 403) return true;
+  if (/unauthenticated|invalid_grant|login_required/i.test(code)) return true;
+  return /login_required|未登录|请先登录|登录已过期|令牌|token.*(expired|invalid)/i.test(msg);
+}
+
+/* 静默续期：refresh token 还有效时完全不打扰主人 */
+async function silentRefreshAuth() {
+  if (!cloud || !cloud.auth) return false;
+  if (typeof cloud.auth.refreshSession === "function") {
+    try {
+      const r = await cloud.auth.refreshSession();   /* forceRefresh：跳过 60 秒冷却 */
+      if (r && r.data && r.data.accessToken) {
+        await refreshAuth();
+        return true;
+      }
+    } catch (e) { /* 续不上就走下面 */ }
+  }
+  return false;
+}
+
+/* 窗口回到前台时核对一次登录态：会话被云端撤销（改密码 / 别处退出 / refresh token 到期）能立刻反映到徽标 */
+async function ensureSessionAlive() {
+  if (!cloud || !cloud.auth) return;
+  try {
+    const s = await cloud.auth.getSession();          /* 内部 ensure()：快过期会顺手续期 */
+    const alive = !!(s && s.data);
+    if (!alive && authUser) { authUser = null; updateLoginBadge(); try { if (typeof updateAccBadge === "function") updateAccBadge(); } catch (e) {} }
+    else if (alive && !authUser) { await refreshAuth(); }
+  } catch (e) { /* 网络抖动不当作掉登录 */ }
+}
+
+/* 订阅 SDK 的登录态事件：SIGNED_OUT（refresh token 被拒）时立刻回到未登录，TOKEN_REFRESHED 只静默续期不动界面 */
+function watchAuth() {
+  if (!cloud || !cloud.auth || typeof cloud.auth.onAuthStateChange !== "function") return;
+  try {
+    cloud.auth.onAuthStateChange((evt) => {
+      if (evt === "SIGNED_OUT") {
+        authUser = null; updateLoginBadge();
+        try { if (typeof updateAccBadge === "function") updateAccBadge(); } catch (e) {}
+      }
+    });
+  } catch (e) {}
+}
+
 /* 弹一句提示 + 内联登录按钮（401 时用） */
 function askLogin(text) {
   const div = addMsg("sys", text + " ");
@@ -292,7 +386,185 @@ function askLogin(text) {
   return div;
 }
 
-async function doLogin() {
+/* 拿到回调 URL 之后的收尾：换 session + 更新界面。窗口模式与粘贴模式共用 */
+async function finishLoginWithUrl(cbUrl, t0, T) {
+  /* SDK 在换 session 前会清掉 PKCE verifier，所以要在这里先看一眼（原来在失败后查，永远是 false） */
+  let verifierBefore = false;
+  try {
+    const pk = Object.keys(sessionStorage).find((k) => k.indexOf("workbuddy-cloud.pkce.") === 0);
+    verifierBefore = !!(pk && sessionStorage.getItem(pk));
+  } catch (e2) { /* ignore */ }
+  const ex = await cloud.auth.handleWorkBuddyCallback(cbUrl);
+  if (!ex || ex.error) {
+    const m = (ex && ex.error && (ex.error.message || ex.error)) || "授权码换不到会话";
+    try {
+      const cu = new URL(cbUrl);
+      const names = [...cu.searchParams.keys()];
+      const lens = {};
+      names.forEach((k) => { lens[k] = (cu.searchParams.get(k) || "").length; });
+      const verifierPresent = verifierBefore;
+      T("callback-error", {
+        ms: Date.now() - t0,
+        status: (ex && ex.error && ex.error.status) || 0,
+        code: (ex && ex.error && ex.error.code) || null,
+        kind: (ex && ex.error && ex.error.kind) || null,
+        msg: String(m),
+        params: names, lens, verifierPresent,
+        cbState: (cu.searchParams.get("state") || "").slice(0, 10),
+        cbCode: (cu.searchParams.get("code") || "").slice(0, 6),
+      });
+    } catch (e2) { /* ignore */ }
+    const reuseHint = /state|expired|consumed/i.test(String(m))
+      ? "\n\n这条多半是授权链接被重复使用了：点 ⚙ →「重新登录（清缓存扫码）」，手机一次扫完，中途别刷新页面。"
+      : "";
+    addMsg("sys", "登录校验没通过：" + m + reuseHint);
+    return { ok: false, msg: m };
+  }
+  const u = await refreshAuth();
+  const nm = u && (u.nickname || u.name || u.email);
+  T("login-ok", { ms: Date.now() - t0, name: nm || null });
+  addMsg("sys", "✅ 登录成功" + (nm ? "，" + nm : "") + "！之后的对话消耗都记在你自己的账号上");
+  try { await initLLM(); } catch (e) { /* ignore */ }
+  return { ok: true };
+}
+
+/* 是不是一条登录回调链接：code/error 可能在 query，也可能在 hash 里 */
+const CB_PARAM = /[?&#](code|error|error_description)=/;
+function isCallbackUrl(s) {
+  if (!s || typeof s !== "string") return false;
+  const t = s.trim();
+  if (t.length < 24 || t.length > 4096) return false;
+  if (!/^https?:\/\//i.test(t)) return false;
+  if (!CB_PARAM.test(t)) return false;
+  return /workbuddy|dafeiyu/i.test(t);          /* 认域名，避免把别的站点的 code 当回调 */
+}
+
+/* 主进程读剪贴板：渲染层的 navigator.clipboard 在窗口失焦时会拒绝，主进程没有这个限制 */
+async function readClipboard() {
+  try {
+    const r = await window.dafeiyu.clipboardRead();
+    return (r && r.ok && r.text) || "";
+  } catch (e) { return ""; }
+}
+
+/* 回调链接弹窗：返回链接字符串，取消返回 null
+   体验目标：主人只要在浏览器里 Ctrl+A / Ctrl+C，这里自动完成，不需要回来粘贴 */
+let pasteWaiter = null;
+function askPasteCallback() {
+  return new Promise((resolve) => {
+    const box = document.getElementById("paste-box");
+    const inp = document.getElementById("paste-url");
+    const err = document.getElementById("paste-err");
+    const tag = document.getElementById("paste-auto");
+    if (!box || !inp) return resolve(null);
+    if (err) err.textContent = "";
+    if (tag) tag.textContent = "";
+    inp.value = "";
+    box.classList.add("show");
+
+    let closed = false, autoTried = false, baseline = null, timer = null, giveUp = null;
+
+    const stop = () => {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (giveUp) { clearTimeout(giveUp); giveUp = null; }
+      document.removeEventListener("keydown", onKey, true);
+    };
+    const done = (val) => {
+      if (closed) return;
+      closed = true;
+      pasteWaiter = null;
+      stop();
+      box.classList.remove("show");
+      resolve(val);
+    };
+    const submit = (val) => {
+      const v = String(val != null ? val : (inp.value || "")).trim();
+      if (!v) { if (err) err.textContent = "先复制浏览器地址栏那条链接"; return false; }
+      if (!/^https?:\/\//i.test(v)) { if (err) err.textContent = "这不像一条链接，请把地址栏里整条地址复制过来"; return false; }
+      if (!CB_PARAM.test(v)) {
+        if (err) err.textContent = "这条地址里没有 code 参数 —— 说明授权没走完。回浏览器把登录/扫码做完，等地址栏变成带 code=… 的那条再复制。";
+        return false;
+      }
+      if (/[?&#]error=/.test(v)) {
+        if (err) err.textContent = "这条是失败回调（带 error 参数），本轮授权被云端拒绝，重新登录一次更稳。";
+        return false;
+      }
+      done(v);
+      return true;
+    };
+
+    /* wantSubmit=false：只填入不提交（弹窗打开时剪贴板里就有的旧链接） */
+    const grab = async (wantSubmit) => {
+      if (closed) return false;
+      const txt = await readClipboard();
+      if (!isCallbackUrl(txt)) return false;
+      const clean = txt.trim().split(/\s+/)[0];
+      if (clean === baseline) {
+        /* 弹窗打开时剪贴板里就是这条（多半是上一轮用剩的）：填进来待确认，绝不自动提交 */
+        if (inp.value.trim() !== clean) inp.value = clean;
+        if (tag && !tag.textContent) tag.textContent = "已自动读取（上次那条，需手动点完成登录）";
+        return false;
+      }
+      if (inp.value.trim() !== clean) inp.value = clean;
+      if (tag) tag.textContent = "已自动读取";
+      if (!wantSubmit || autoTried) return true;
+      autoTried = true;
+      if (err) err.textContent = "";
+      if (tag) tag.textContent = "已从剪贴板读取，正在完成登录…";
+      setTimeout(() => { if (!closed) submit(clean); }, 240);
+      return true;
+    };
+
+    const onKey = (ev) => {
+      if (ev.key === "Escape") { ev.stopPropagation(); done(null); }
+      if (ev.key === "Enter" && document.activeElement === inp) { ev.stopPropagation(); submit(); }
+    };
+
+    pasteWaiter = { done };
+    document.getElementById("paste-ok").onclick = () => submit();
+    document.getElementById("paste-cancel").onclick = () => done(null);
+
+    const clipBtn = document.getElementById("paste-clip");
+    if (clipBtn) clipBtn.onclick = async () => {
+      const got = await grab(false);
+      if (got) { if (err) err.textContent = ""; if (tag) tag.textContent = "已读取，点「完成登录」"; return; }
+      const txt = await readClipboard();
+      if (txt) inp.value = txt.trim().split(/\s+/)[0];
+      if (err) err.textContent = "剪贴板里没有登录回调链接，回浏览器把地址栏那条复制一下（Ctrl+A 再 Ctrl+C）";
+    };
+
+    /* 手动粘进来就自动提交，省一次点击 */
+    inp.onpaste = () => {
+      setTimeout(() => {
+        const v = (inp.value || "").trim();
+        if (isCallbackUrl(v) && /[?&#]code=/.test(v)) submit(v);
+      }, 90);
+    };
+
+    document.addEventListener("keydown", onKey, true);
+    setTimeout(() => { try { inp.focus(); } catch (e) { /* ignore */ } }, 60);
+
+    (async () => {
+      const cur = await readClipboard();
+      baseline = cur ? cur.trim().split(/\s+/)[0] : null;
+      if (!closed) await grab(false);          /* 打开时已有就填上，不擅自提交 */
+      if (closed) return;
+      timer = setInterval(() => { grab(true); }, 800);   /* 复制的那一刻自动走完 */
+      giveUp = setTimeout(() => {
+        if (closed) return;
+        if (timer) { clearInterval(timer); timer = null; }
+        if (tag) tag.textContent = "";
+      }, 8 * 60 * 1000);
+    })();
+  });
+}
+
+/* 登录：
+   opts.fresh    = true  → 清掉登录分区缓存，强制重新扫码
+   opts.external = true  → 直接用系统浏览器 + 粘贴回调（内置窗口闪退时的可靠路线）
+   窗口这条路拿不到回调时，会自动降级到浏览器 + 粘贴，不用用户再点一次 */
+async function doLogin(opts) {
+  const o = opts || {};
   if (authBusy) return { ok: false, msg: "正在登录中" };
   if (!cloud || !cloud.auth) {
     addMsg("sys", "AI 服务组件没加载上（检查网络后重启桌宠再试）");
@@ -303,32 +575,61 @@ async function doLogin() {
 
   authBusy = true;
   const b = loginBtn(); const old = b ? b.textContent : "";
-  if (b) { b.textContent = "…"; b.title = "正在打开登录窗口"; }
+  if (b) { b.textContent = "…"; b.title = o.external ? "正在打开浏览器" : "正在打开登录窗口"; }
+  const T = (stage, data) => { try { window.dafeiyu.loginTrace(stage, data); } catch (e) { /* ignore */ } };
+  const t0 = Date.now();
   try {
     const r = await cloud.auth.signInWithOAuth({ provider: "workbuddy", redirectTo });
     if (!r || r.error || !r.data || !r.data.url) {
       const m = (r && r.error && (r.error.message || r.error)) || "拿不到登录地址";
+      T("sdk-error", { msg: String(m) });
       addMsg("sys", "登录没起来：" + m);
       return { ok: false, msg: m };
     }
-    const opened = await window.dafeiyu.oauthOpen(r.data.url, redirectTo);
-    if (!opened || !opened.ok) {
-      if (opened && opened.msg) addMsg("sys", "登录没完成：" + opened.msg);
-      return { ok: false, msg: (opened && opened.msg) || "cancelled" };
+    const authUrl = r.data.url;
+    try {
+      const u = new URL(authUrl);
+      T("auth-url", {
+        provider: u.searchParams.get("provider"),
+        callbackUrl: u.searchParams.get("callback_url"),
+        challenge: (u.searchParams.get("code_challenge") || "").slice(0, 8),
+        method: u.searchParams.get("code_challenge_method"),
+        fresh: !!o.fresh, external: !!o.external,
+      });
+    } catch (e) { T("auth-url", { raw: String(authUrl).slice(0, 120) }); }
+
+    /* 路线 A：系统浏览器 + 粘贴回调（最可靠，绕开内置窗口的所有坑） */
+    if (o.external) {
+      const re = await window.dafeiyu.openExternal(authUrl);
+      if (!re || !re.ok) { addMsg("sys", "打不开系统浏览器：" + ((re && re.msg) || "未知原因")); return { ok: false, msg: "no-browser" }; }
+      addMsg("sys", "已在浏览器打开登录页。浏览器里若已有 WorkBuddy 登录态，会直接跳到一个显示「链接不完整」的页面 —— 那是授权已通过的兜底页，别关它：按 Ctrl+A 再 Ctrl+C 复制地址栏，这里会自动读取完成登录。");
+      const pasted = await askPasteCallback();
+      T("paste-return", { got: !!pasted, ms: Date.now() - t0 });
+      if (!pasted) return { ok: false, msg: "cancelled" };
+      return await finishLoginWithUrl(pasted, t0, T);
     }
-    /* 用本地 PKCE verifier 换 session */
-    const ex = await cloud.auth.handleWorkBuddyCallback(opened.url);
-    if (!ex || ex.error) {
-      const m = (ex && ex.error && (ex.error.message || ex.error)) || "授权码换不到会话";
-      addMsg("sys", "登录校验没通过：" + m + "（再点一次 🔑 重试）");
-      return { ok: false, msg: m };
+
+    /* 路线 B：内置登录窗 */
+    addMsg("sys", "登录窗口已打开：请尽量在 2 分钟内完成扫码授权 —— 授权 state 有时效，拖太久会被云端判为过期。");
+    const opened = await window.dafeiyu.oauthOpen(authUrl, redirectTo, !!o.fresh);
+    T("oauth-return", {
+      ok: !!(opened && opened.ok), ms: Date.now() - t0,
+      msg: (opened && opened.msg) || null, via: (opened && opened.via) || null,
+      loaded: !!(opened && opened.loaded),
+    });
+    if (opened && opened.ok && opened.url) {
+      return await finishLoginWithUrl(opened.url, t0, T);
     }
-    const u = await refreshAuth();
-    const nm = u && (u.nickname || u.name || u.email);
-    addMsg("sys", "✅ 登录成功" + (nm ? "，" + nm : "") + "！之后的对话消耗都记在你自己的账号上");
-    /* 登录后模型清单可能才拿得到，重新拉一遍 */
-    try { await initLLM(); } catch (e) {}
-    return { ok: true };
+
+    /* 窗口没走通（被关掉 / 没等到回调）：就地降级到浏览器 + 粘贴，URL 与 PKCE verifier 都还是这一份 */
+    const why = (opened && opened.msg) || "cancelled";
+    addMsg("sys", "窗口登录没完成（" + why + "），已改用浏览器登录：扫完把地址栏链接粘回来就能完成。");
+    const re2 = await window.dafeiyu.openExternal(authUrl);
+    if (!re2 || !re2.ok) { addMsg("sys", "打不开系统浏览器：" + ((re2 && re2.msg) || "未知原因")); return { ok: false, msg: why }; }
+    const pasted2 = await askPasteCallback();
+    T("paste-return", { got: !!pasted2, ms: Date.now() - t0, fallback: true });
+    if (!pasted2) return { ok: false, msg: why };
+    return await finishLoginWithUrl(pasted2, t0, T);
   } catch (e) {
     addMsg("sys", "登录过程中出错了：" + (e && e.message));
     return { ok: false, msg: e && e.message };
@@ -339,12 +640,232 @@ async function doLogin() {
   }
 }
 
-async function doLogout() {
-  try { if (cloud && cloud.auth) await cloud.auth.signOut(); } catch (e) { /* ignore */ }
+/* ---------------- 登录态：本机退出 / 跨机搬迁 / 诊断 ----------------
+   SDK 把会话存在 localStorage「workbuddy-cloud.session.<publishableKey>」，
+   清掉这条就等于本机未登录，不会通知服务端，别的电脑也就不受影响。 */
+const SESSION_PREFIX = "workbuddy-cloud.session.";
+
+/* 取"当前该用哪条会话"：正常只有一个 publishableKey，也就只有一条；
+   万一残留了多条（换过应用公钥 / 搬过登录态），取过期时间最晚的那条，而不是按顺序撞运气 */
+function sessionKey() {
+  const ks = allSessionKeys();
+  if (!ks.length) return null;
+  if (ks.length === 1) return ks[0];
+  let best = ks[0], bestAt = -1;
+  ks.forEach((k) => {
+    try {
+      const o = JSON.parse(localStorage.getItem(k) || "null");
+      const at = (o && Number(o.expiresAt)) || 0;
+      if (at > bestAt) { bestAt = at; best = k; }
+    } catch (e) { /* ignore */ }
+  });
+  return best;
+}
+
+function allSessionKeys() {
+  const out = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.indexOf(SESSION_PREFIX) === 0) out.push(k);
+    }
+  } catch (e) { /* ignore */ }
+  return out;
+}
+
+/* 只清本机：先走 SDK 的 sessions.clear()（会正常 emit SIGNED_OUT），
+   再把所有同前缀残留一并清掉 —— 换过公钥/搬过登录态时可能不止一条 */
+function clearLocalSession() {
+  let did = false;
+  try {
+    const sm = cloud && cloud.auth && cloud.auth.sessions;
+    if (sm && typeof sm.clear === "function") { sm.clear(); did = true; }
+  } catch (e) { /* fall through */ }
+  const ks = allSessionKeys();
+  ks.forEach((k) => { try { localStorage.removeItem(k); did = true; } catch (e) {} });
+  return did;
+}
+
+/* 退出登录：默认先问「仅本机」还是「所有设备」
+   —— 以前不区分，一律 POST /v1/user/signout（body 为空、不带设备标识），
+   云端据此只能按账号整体吊销，等于在 A 电脑退出会把 B 电脑一起踢了
+   传 "local" / "all" 可跳过询问（脚本、快捷键直接指定） */
+async function doLogout(mode) {
+  let action = mode === "all" ? "all" : (mode === "local" ? "local" : "local");
+  if (!mode) {
+    try {
+      if (window.dafeiyu && typeof window.dafeiyu.logoutAsk === "function") {
+        const r = await window.dafeiyu.logoutAsk();
+        action = (r && r.action) || "local";
+      }
+    } catch (e) { action = "local"; }
+  }
+  if (action === "cancel") return { ok: false, cancelled: true };
+
+  if (action === "all") {
+    try { if (cloud && cloud.auth) await cloud.auth.signOut(); } catch (e) { /* ignore */ }
+    clearLocalSession();
+  } else {
+    clearLocalSession();
+  }
   authUser = null;
   updateLoginBadge();
   try { if (typeof updateAccBadge === "function") updateAccBadge(); } catch (e) { /* 忽略 */ }
-  addMsg("sys", "已退出登录。要聊天的话点右上角 🔑 重新登录");
+  addMsg("sys", action === "all"
+    ? "已退出登录（所有设备）。要聊天的话点右上角 🔑 重新登录"
+    : "已在本机退出登录，其他电脑不受影响。要聊天的话点右上角 🔑 重新登录");
+  return { ok: true, action };
+}
+
+/* 导出本机登录态：原样打包 localStorage 里那条，连同它的 key 一起带走 */
+function buildSessionPack() {
+  const k = sessionKey();
+  if (!k) return { ok: false, msg: "not-logged-in" };
+  let raw = "";
+  try { raw = localStorage.getItem(k) || ""; } catch (e) { /* ignore */ }
+  if (!raw) return { ok: false, msg: "empty" };
+  let ses = null;
+  try { ses = JSON.parse(raw); } catch (e) { /* 交给下面的校验 */ }
+  if (!ses || !ses.accessToken || !ses.refreshToken) return { ok: false, msg: "incomplete" };
+  return {
+    ok: true,
+    text: JSON.stringify({
+      v: 1, app: "dafeiyu-pet", key: k,
+      exportedAt: new Date().toISOString(),
+      note: "这是大肥鱼桌宠的登录态文件，等价于账号凭证，别发给别人。",
+      session: ses,
+    }, null, 2),
+  };
+}
+
+/* 把导入文件的内容写回本机：先清同前缀旧会话，再写入，最后向云端核一次 */
+async function applySessionPack(text) {
+  let pack = null;
+  try { pack = JSON.parse(text); } catch (e) { return { ok: false, msg: "bad-json" }; }
+  const ses = pack && pack.session, key = pack && pack.key;
+  if (!ses || typeof key !== "string" || key.indexOf(SESSION_PREFIX) !== 0 ||
+      typeof ses.accessToken !== "string" || !ses.accessToken ||
+      typeof ses.refreshToken !== "string" || !ses.refreshToken ||
+      typeof ses.expiresAt !== "number") {
+    return { ok: false, msg: "bad-shape" };
+  }
+  allSessionKeys().forEach((k) => { try { localStorage.removeItem(k); } catch (e) {} });
+  try { localStorage.setItem(key, JSON.stringify(ses)); } catch (e) {
+    return { ok: false, msg: "write-failed", detail: e && e.message };
+  }
+  const u = await refreshAuth();
+  if (!u) return { ok: false, msg: "rejected-by-cloud" };
+  try { await initLLM(); } catch (e) {}
+  updateLoginBadge();
+  try { if (typeof updateAccBadge === "function") updateAccBadge(); } catch (e) {}
+  return { ok: true, user: u };
+}
+
+function explainSessionErr(code) {
+  return {
+    "not-logged-in": "本机还没登录，先点右上角 🔑 登录再导出。",
+    empty: "读不到本机登录态（localStorage 里那条是空的）。",
+    incomplete: "本机登录态不完整（缺 accessToken / refreshToken），先重新登录一次再说。",
+    "no-api": "当前版本不支持这个操作（preload 里没有对应通道）。",
+    "bad-json": "这个文件不是登录态文件（JSON 解析失败）。",
+    "bad-shape": "文件内容不对：缺 key / accessToken / refreshToken / expiresAt。",
+    "write-failed": "写入本机失败。",
+    "rejected-by-cloud": "登录态写进去了，但云端不认（可能已在别处被吊销／过期太久）。点右上角 🔑 重新登录即可。",
+  }[code] || ("操作失败：" + code);
+}
+
+async function exportSession() {
+  const p = buildSessionPack();
+  if (!p.ok) { addMsg("sys", explainSessionErr(p.msg)); return p; }
+  if (!window.dafeiyu || typeof window.dafeiyu.sessionExport !== "function") {
+    addMsg("sys", explainSessionErr("no-api")); return { ok: false, msg: "no-api" };
+  }
+  const r = await window.dafeiyu.sessionExport(p.text);
+  if (r && r.ok) {
+    addMsg("sys", "✅ 登录态已导出：\n" + r.path + "\n\n拷到另一台电脑，点右上角 ⚙ →「导入登录态」，就不用在新电脑上重新登录了（旧设备也不会被踢）。");
+  } else if (!(r && r.canceled)) {
+    addMsg("sys", "导出没成功：" + ((r && r.msg) || "未知原因"));
+  }
+  return r || { ok: false };
+}
+
+/* 导入登录态：文件对话框 → 校验 → 写回 → 核验 */
+async function importSession() {
+  if (!window.dafeiyu || typeof window.dafeiyu.sessionImport !== "function") {
+    addMsg("sys", explainSessionErr("no-api")); return { ok: false, msg: "no-api" };
+  }
+  const r = await window.dafeiyu.sessionImport();
+  if (!r || !r.ok) {
+    if (!(r && r.canceled)) addMsg("sys", "导入没成功：" + ((r && r.msg) || "未知原因"));
+    return r || { ok: false };
+  }
+  const res = await applySessionPack(r.data);
+  if (!res.ok) { addMsg("sys", explainSessionErr(res.msg)); return res; }
+  const nm = res.user && (res.user.nickname || res.user.name || res.user.email);
+  addMsg("sys", "✅ 已导入登录态" + (nm ? "，" + nm : "") + "，可以直接聊天了。");
+  return res;
+}
+
+/* 诊断：刷新一次，看云端到底返不返新 refresh_token（决定能不能多设备共用一条会话）
+   只回长度和布尔值，不把令牌打到控制台 */
+async function authDiag() {
+  const k = sessionKey();
+  if (!k) return { loggedIn: false };
+  let s = null;
+  try { s = JSON.parse(localStorage.getItem(k) || "null"); } catch (e) { /* ignore */ }
+  if (!s) return { loggedIn: false, msg: "session 解析失败" };
+  const before = s.refreshToken || "";
+  const out = {
+    loggedIn: true,
+    keyTail: k.slice(-12),
+    expiresAt: new Date(s.expiresAt).toISOString(),
+    expiresInSec: Math.round((s.expiresAt - Date.now()) / 1000),
+    accessLen: (s.accessToken || "").length,
+    refreshLenBefore: before.length,
+  };
+  try {
+    const r = await cloud.auth.refreshSession();
+    const n = r && r.data;
+    out.refreshOk = !!(n && n.accessToken);
+    if (n) {
+      out.refreshLenAfter = (n.refreshToken || "").length;
+      out.refreshReturned = !!(n.refreshToken);
+      out.refreshRotated = n.refreshToken ? n.refreshToken !== before : null;
+      out.newExpiresInSec = Math.round((n.expiresAt - Date.now()) / 1000);
+    }
+  } catch (e) {
+    out.refreshOk = false;
+    out.err = String((e && (e.code || e.kind || e.message)) || e);
+  }
+  return out;
+}
+
+/* 一键诊断：跑一次续期，把结论翻成人话打进气泡，同时落盘到 ~/.workbuddy/dafeiyu-auth-diag.json */
+async function runDiagAndSave() {
+  const d = await authDiag();
+  let ver = "";
+  try { ver = (document.getElementById("ver-no") || {}).textContent || ""; } catch (e) {}
+  const pack = { at: new Date().toISOString(), version: ver, platform: navigator.platform, result: d };
+  let saved = "";
+  try {
+    if (window.dafeiyu && typeof window.dafeiyu.diagSave === "function") {
+      const r = await window.dafeiyu.diagSave(pack);
+      if (r && r.ok) saved = r.path;
+    }
+  } catch (e) { /* 落盘失败不影响结论展示 */ }
+
+  let human;
+  if (!d.loggedIn) {
+    human = "本机没有登录态（还没登录，或已经在本机退出）。先点右上角 🔑 登录再诊断。";
+  } else if (d.refreshOk) {
+    if (!d.refreshReturned) human = "⚠️ 续期成功，但响应里没带新的 refresh token —— 到期后可能续不上，别多设备共用。";
+    else if (d.refreshRotated) human = "续期正常。云端每次换新 refresh token（轮换）→ 两台同时挂会互踢，换机请用「导出/导入登录态」而不是重新登录。";
+    else human = "续期正常。云端不换新 refresh token → 两台机器可以共用同一条会话，不会互踢。";
+  } else {
+    human = "续期失败（" + (d.err || "未知") + "）。若为 invalid_grant / unauthenticated，说明这条会话已被吊销，点 🔑 重新登录。";
+  }
+  addMsg("sys", "🔎 登录诊断\n" + human + (saved ? "\n\n详细结果已写入：\n" + saved : ""));
+  return d;
 }
 
 /* 登录按钮：未登录 → 登录；已登录 → 退出 */
@@ -355,9 +876,44 @@ function bindLoginBtn() {
 }
 bindLoginBtn();
 updateLoginBadge();
+watchAuth();
+/* 窗口每次回到前台核对一次登录态：挂机久了 refresh token 被撤销也能当场发现，而不是等下一次发消息才炸 */
+window.addEventListener("focus", () => { ensureSessionAlive(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) ensureSessionAlive(); });
+
+/* ⚙ 面板里的「导出 / 导入登录态」「登录诊断」 */
+(function bindSessionTransfer() {
+  const ex = document.getElementById("cfg-export-login");
+  const im = document.getElementById("cfg-import-login");
+  const dg = document.getElementById("cfg-diag-login");
+  const lf = document.getElementById("cfg-login-fresh");
+  const lb = document.getElementById("cfg-login-browser");
+  if (ex) ex.addEventListener("click", () => { exportSession(); });
+  if (im) im.addEventListener("click", () => { importSession(); });
+  if (dg) dg.addEventListener("click", () => { runDiagAndSave(); });
+  /* 重新登录：清掉登录分区缓存，强制回到扫码页（应对「一闪就过」） */
+  if (lf) lf.addEventListener("click", () => {
+    const box = document.getElementById("cfg-box");
+    if (box) box.classList.remove("show");
+    doLogin({ fresh: true });
+  });
+  /* 浏览器登录：绕开内置窗口，走「系统浏览器 + 粘贴回调」 */
+  if (lb) lb.addEventListener("click", () => {
+    const box = document.getElementById("cfg-box");
+    if (box) box.classList.remove("show");
+    doLogin({ external: true });
+  });
+})();
 
 /* 「🧠 大脑」等地方需要知道当前是否掉登录：给外部一个只读探针（验证脚本用） */
-window.__dfyAuth = { refresh: refreshAuth, login: doLogin, logout: doLogout, get user() { return authUser; } };
+window.__dfyAuth = {
+  refresh: refreshAuth, login: doLogin, logout: doLogout, heal: silentRefreshAuth,
+  exportSession, importSession, diag: authDiag, clearLocal: clearLocalSession,
+  diagSave: runDiagAndSave,
+  /* 纯逻辑（不碰对话框），供验证脚本直接调用 */
+  sessionKey, allSessionKeys, buildPack: buildSessionPack, applyPack: applySessionPack,
+  get user() { return authUser; },
+};
 
 let modelId = null, abortCtrl = null, generating = false;
 let pcEnabled = true;
@@ -1059,7 +1615,7 @@ function customChunkGen(reqId, cfg, messages) {
   })();
 }
 
-async function streamOnce(messages) {
+async function streamOnce(messages, retried) {
   let content = "", bubble = null, sentEvents = 0, usage = null;
   let stream;
   if (modelId === "custom") {
@@ -1080,29 +1636,39 @@ async function streamOnce(messages) {
       signal: abortCtrl.signal,
     });
   }
-  for await (const chunk of stream) {
-    if (chunk.usage) usage = chunk.usage;   // 有的 SDK/渠道只在最后一个 chunk 回 usage
-    const delta = chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
-    /* GLM-5.3 / DeepSeek 思考模式：先吐 reasoning_content，正文要等一会儿。
-       思考过程不塞进气泡（太长），只用来给主人一个"它真的在干活"的信号 */
-    if (delta && delta.reasoning_content && !content) {
-      if (!bubble) { bubble = addMsg("fish", "🤔 思考中…"); bubble.dataset.thinking = "1"; }
-      continue;
-    }
-    if (delta && delta.content) {
-      content += delta.content;
-      const parsed = splitSurfEvents(stripSafetyTag(content));
-      if (parsed.events.length > sentEvents) {
-        parsed.events.slice(sentEvents).forEach(emitSurfEvent);
-        sentEvents = parsed.events.length;
+  try {
+    for await (const chunk of stream) {
+      if (chunk.usage) usage = chunk.usage;   // 有的 SDK/渠道只在最后一个 chunk 回 usage
+      const delta = chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
+      /* GLM-5.3 / DeepSeek 思考模式：先吐 reasoning_content，正文要等一会儿。
+         思考过程不塞进气泡（太长），只用来给主人一个"它真的在干活"的信号 */
+      if (delta && delta.reasoning_content && !content) {
+        if (!bubble) { bubble = addMsg("fish", "🤔 思考中…"); bubble.dataset.thinking = "1"; }
+        continue;
       }
-      if (!parsed.shown && !bubble) continue;
-      if (!bubble) bubble = addMsg("fish", "");
-      if (bubble.dataset.thinking) delete bubble.dataset.thinking;
-      bubble.textContent = parsed.shown;
-      bubble.dataset.raw = parsed.shown;
-      msgsEl.scrollTop = msgsEl.scrollHeight;
+      if (delta && delta.content) {
+        content += delta.content;
+        const parsed = splitSurfEvents(stripSafetyTag(content));
+        if (parsed.events.length > sentEvents) {
+          parsed.events.slice(sentEvents).forEach(emitSurfEvent);
+          sentEvents = parsed.events.length;
+        }
+        if (!parsed.shown && !bubble) continue;
+        if (!bubble) bubble = addMsg("fish", "");
+        if (bubble.dataset.thinking) delete bubble.dataset.thinking;
+        bubble.textContent = parsed.shown;
+        bubble.dataset.raw = parsed.shown;
+        msgsEl.scrollTop = msgsEl.scrollHeight;
+      }
     }
+  } catch (e) {
+    /* access token 被服务端判过期时 SDK 直接抛 401（它只在"快过期"时自动续）：
+       这一轮还没吐任何字 → 静默续期后原样重试一次，主人完全无感；已经开吐了就照原样抛，不重复吐字 */
+    const untouched = !content && !bubble;
+    if (!retried && untouched && modelId !== "custom" && isAuthErr(e) && (await silentRefreshAuth())) {
+      return streamOnce(messages, true);
+    }
+    throw e;
   }
   if (usage) bumpUsage(usage);              // 今日对话账单（社区 XT-nya 版大肥鱼灵感）
   return { content: splitSurfEvents(stripSafetyTag(content)).shown, bubble };
@@ -1311,11 +1877,16 @@ async function runTurn(userText, opts) {
     const raw = String((e && (e.message || e.error)) || "");
     if (e && e.name === "AbortError") {
       addMsg("sys", "（被叫停了）");
-    } else if (/登录|login_required|401/i.test(raw)) {
-      /* 云端要求登录：清掉失效会话，直接给登录入口，别让人对着“网络开小差”发懵 */
-      authUser = null; updateLoginBadge();
-      if (cloud && cloud.auth) { try { await cloud.auth.signOut(); } catch (err) {} }
-      askLogin("这次请求被云端挡回来了：要先登录 WorkBuddy 账号才能用。");
+    } else if (modelId !== "custom" && isAuthErr(e)) {
+      /* 先静默续期：refresh token 还有效时完全不打扰主人；续不上才清会话、给登录入口 */
+      const healed = await silentRefreshAuth();
+      if (healed) {
+        addMsg("sys", "登录状态刚续上了，消息没发出去的话再说一次就好～");
+      } else {
+        authUser = null; updateLoginBadge();
+        if (cloud && cloud.auth) { try { await cloud.auth.signOut(); } catch (err) {} }
+        askLogin("登录已过期（云端把这次请求挡回来了）。点下面重新登录一下～");
+      }
     } else {
       console.error("turn failed:", (e && e.name) + " " + (e && e.message),
         (e && e.response) ? JSON.stringify(e.response).slice(0, 300) : "");

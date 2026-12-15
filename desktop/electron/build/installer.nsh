@@ -1,6 +1,7 @@
 ; 大肥鱼桌宠 · 自定义 NSIS 片段
 ; 1) 安装向导底部版权行
 ; 2) 安装时写入开机自启（HKCU Run），卸载时清理
+; 3) 1.1.21 起：固定“仅当前用户安装”，跳过「为所有用户 / 仅为当前用户」选择页
 ;
 ; 【重要】本文件刻意不使用任何 nsDialogs 自定义页面。
 ; 原因：1.1.0 用自定义向导页提供「开机自启」勾选，在部分机器上点「安装」
@@ -17,6 +18,16 @@
 
 ; 版权与开发者：安装向导每一页底部都显示这一行（文案全局统一）
 BrandingText "大肥鱼桌宠 · 开发者 Dudu Studio · Copyright © 2026 Dudu Studio. All Rights Reserved."
+
+; [1.1.21] 跳过安装模式选择页（electron-builder 模板 multiUserUi.nsh 会在页面回调开头
+; 插入本宏，随后检查 $isForceCurrentInstall）。该页会加载 nsDialogs.dll 并调用
+; System::Call advapi32::GetUserName，而 System.dll 插件在 1.1.19/1.1.20 已被事件日志
+; 证实会在 .onInit 阶段 0xc0000005 崩溃（见 CHANGELOG 1.1.21、build/patch-nsis-templates.js）。
+; 固定按“仅为当前用户”安装：装到 %LOCALAPPDATA%\Programs\DafeiyuPet，不需要管理员权限。
+; 安装器和卸载器两趟编译都要定义本宏（卸载器同样有这一页），故不放在 BUILD_UNINSTALLER 判断里。
+!macro customInstallMode
+  StrCpy $isForceCurrentInstall "1"
+!macroend
 
 !ifndef BUILD_UNINSTALLER
   !macro customInstall

@@ -197,16 +197,18 @@ const mockServer = http.createServer((req, res) => {
   check("已登录发送 → 不弹登录引导", gate2.hasLoginPrompt === false);
   check("已登录发送 → 消息进入流程（出现 user 气泡）", gate2.userBubble >= 1, String(gate2.userBubble));
 
-  /* ---------- ⑥ 退出登录 ---------- */
+  /* ---------- ⑥ 退出登录（指定 local，跳过询问框） ---------- */
   const outRes = JSON.parse(await E(`(async () => {
     const origSignOut = cloud.auth.signOut.bind(cloud.auth);
-    cloud.auth.signOut = async () => ({ data: null, error: null });
+    let signOutCalled = 0;
+    cloud.auth.signOut = async () => { signOutCalled++; return { data: null, error: null }; };
     document.getElementById("msgs").innerHTML = "";
-    await window.__dfyAuth.logout();
+    await window.__dfyAuth.logout("local");
     const out = {
       user: window.__dfyAuth.user,
       btnText: (document.getElementById("login")||{}).textContent,
       acc: (document.getElementById("acc")||{}).textContent,
+      signOutCalled,
       texts: [...document.querySelectorAll("#msgs .msg")].map(e => e.textContent),
     };
     cloud.auth.signOut = origSignOut;
@@ -215,7 +217,76 @@ const mockServer = http.createServer((req, res) => {
   check("退出后 authUser 为空", outRes.user === null, JSON.stringify(outRes.user));
   check("退出后按钮回 🔑", (outRes.btnText || "").includes("🔑"), outRes.btnText);
   check("退出后徽标回「未登录」", outRes.acc === "未登录", outRes.acc);
-  check("退出后提示可见", outRes.texts.some((t) => t.includes("已退出登录")), outRes.texts.join(" | ").slice(0, 120));
+  check("仅本机退出未通知服务端（不踢别的设备）", outRes.signOutCalled === 0, "signOutCalled=" + outRes.signOutCalled);
+  check("退出后提示可见", outRes.texts.some((t) => t.includes("退出登录")), outRes.texts.join(" | ").slice(0, 120));
+
+  /* ---------- ⑦ token 过期自愈（401 → 静默续期 → 重试） ---------- */
+  const heal = JSON.parse(await E(`(async () => {
+    const out = {};
+    const oS = cloud.auth.getSession.bind(cloud.auth),
+          oU = cloud.auth.getUser.bind(cloud.auth),
+          oR = cloud.auth.refreshSession.bind(cloud.auth),
+          oC = cloud.llm.chat.completions.create.bind(cloud.llm.chat.completions);
+    cloud.auth.getSession = async () => ({ data: { user: { nickname: "测试小鱼" }, accessToken: "T" }, error: null });
+    cloud.auth.getUser = async () => ({ data: { nickname: "测试小鱼" }, error: null });
+    await window.__dfyAuth.refresh();
+
+    /* 错误分类 */
+    out.isAuth401 = isAuthErr({ status: 401, message: "HTTP 401" });
+    out.isAuthLogin = isAuthErr({ message: "login_required" });
+    out.isAuthOther = isAuthErr({ status: 500, message: "network down" });
+    out.isAuthAbort = isAuthErr({ name: "AbortError", message: "aborted" });
+
+    /* 续期：成功 / 失败 */
+    cloud.auth.refreshSession = async () => ({ data: { accessToken: "N", refreshToken: "R2", expiresAt: Date.now() + 3600000, user: { nickname: "测试小鱼" } }, error: null });
+    out.healOk = await silentRefreshAuth();
+    cloud.auth.refreshSession = async () => ({ data: null, error: { kind: "unauthenticated", message: "invalid_grant" } });
+    out.healFail = await silentRefreshAuth();
+    out.stillUser = !!(window.__dfyAuth.user);
+
+    /* 401 → 静默续期 → 原样重试一次，主人无感 */
+    let createCalls = 0, refreshCalls = 0;
+    cloud.auth.refreshSession = async () => { refreshCalls++; return { data: { accessToken: "N", refreshToken: "R3", expiresAt: Date.now() + 3600000, user: { nickname: "测试小鱼" } }, error: null }; };
+    cloud.llm.chat.completions.create = function () {
+      createCalls++;
+      if (createCalls === 1) return (async function* () { const e = new Error("请先登录"); e.status = 401; throw e; })();
+      return (async function* () { yield { choices: [{ delta: { content: "续上了" } }] }; })();
+    };
+    document.getElementById("msgs").innerHTML = "";
+    const r1 = await streamOnce([{ role: "user", content: "hi" }]);
+    out.retryText = r1.content; out.retryCreate = createCalls; out.retryRefresh = refreshCalls;
+
+    /* 一直 401：只重试一次就抛，不无限循环 */
+    createCalls = 0; refreshCalls = 0;
+    cloud.llm.chat.completions.create = function () { createCalls++; return (async function* () { const e = new Error("请先登录"); e.status = 401; throw e; })(); };
+    let threw = false;
+    try { await streamOnce([{ role: "user", content: "hi" }]); } catch (e) { threw = true; }
+    out.hardThrew = threw; out.hardCreate = createCalls; out.hardRefresh = refreshCalls;
+
+    /* 已经吐字之后 401：不重试，避免同一句话吐两遍 */
+    createCalls = 0;
+    cloud.llm.chat.completions.create = function () { createCalls++; return (async function* () { yield { choices: [{ delta: { content: "说到一半" } }] }; const e = new Error("HTTP 401"); e.status = 401; throw e; })(); };
+    threw = false;
+    try { await streamOnce([{ role: "user", content: "hi" }]); } catch (e) { threw = true; }
+    out.midThrew = threw; out.midCreate = createCalls;
+
+    cloud.auth.getSession = oS; cloud.auth.getUser = oU;
+    cloud.auth.refreshSession = oR; cloud.llm.chat.completions.create = oC;
+    document.getElementById("msgs").innerHTML = "";
+    return JSON.stringify(out);
+  })()`, 45000));
+  check("401 判定为登录失效", heal.isAuth401 === true);
+  check("login_required 判定为登录失效", heal.isAuthLogin === true);
+  check("普通网络错误不误判成登录失效", heal.isAuthOther === false);
+  check("用户主动停止不误判成登录失效", heal.isAuthAbort === false);
+  check("续期成功返回 true", heal.healOk === true);
+  check("续期失败返回 false", heal.healFail === false);
+  check("续期成功后登录态还在", heal.stillUser === true);
+  check("401 后自动续期并重试，回复成功送达", heal.retryText === "续上了", heal.retryText);
+  check("重试只发两次请求（原请求 + 1 次重试）", heal.retryCreate === 2, String(heal.retryCreate));
+  check("重试前只续期一次", heal.retryRefresh === 1, String(heal.retryRefresh));
+  check("持续 401 时只重试一次就放弃", heal.hardThrew === true && heal.hardCreate === 2, "calls=" + heal.hardCreate);
+  check("已经吐字后的 401 不再重试（不重复吐字）", heal.midThrew === true && heal.midCreate === 1, "calls=" + heal.midCreate);
 
   console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
   try { child.kill(); } catch (e) {}

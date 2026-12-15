@@ -3,6 +3,66 @@
 All notable changes to this project are documented here. Versioning follows SemVer (major.minor.patch).
 Developer: **Dudu Studio**
 
+## [1.1.23] - 2026-12-15
+
+### 🐛 Fix: sign-in reports success, then immediately asks you to sign in again
+
+- **Symptom**: after scanning the QR code, a bubble says "✅ Signed in, dudu!", but the very next message pops up "Sign in to your WorkBuddy account to chat with cloud models". Checking the sign-in diagnostics 30 seconds later shows `loggedIn: false`.
+- **Root cause** (reproduced packet by packet against 1.1.22):
+  1. `POST /.cloud/auth/v1/login-workbuddy` returns 200 and the session is written to localStorage;
+  2. the SDK then calls `GET /.cloud/auth/v1/user/me` to fetch the nickname. Because only the login endpoint had `Origin` patched, this request still lacks a valid origin and the cloud answers **401 `invalid_grant`** ("the session is invalid, expired or issued for another client");
+  3. the SDK treats `invalid_grant` as a revoked credential and **immediately wipes the session** (`sessions.clear()` + `SIGNED_OUT`);
+  4. `refreshAuth()` fell back to the name stored in the session, so the UI still printed "Signed in", while `initLLM()` then found an empty session and cleared `authUser` — hence "success, then sign in again".
+- **Fix**: `installLoginOriginFix()` in `main.js` now adds `Origin` (set to the request's own origin) to **every request whose path starts with `/.cloud/`** (`login-workbuddy`, `user/me`, `llm/models`, `chat/completions`). All other requests are untouched.
+- **Verification**: before: `login 200 → user/me 401 → session wiped`; after: `login 200 → user/me 200 → llm/models 200 → session refresh 200`, with `authUser=dudu` staying signed in and the model list loading normally.
+
+## [1.1.22] - 2026-12-15
+
+### 🐛 Fix: WorkBuddy sign-in always failing with 400 "the state parameter is invalid, expired or already consumed"
+
+- **Root cause**: the cloud validates the `Origin` header on `POST /.cloud/auth/v1/login-workbuddy` — it must be the registered app origin. The chat window is loaded from `file://`, so Chromium cannot send a valid Origin (missing or `null`), and the cloud returns that misleading 400 message.
+- **Fix**: the main process installs a `webRequest.onBeforeSendHeaders` handler on the default session that rewrites `Origin` (to the request's own origin) for `/.cloud/auth/v1/login-workbuddy` only.
+- **Verification**: full sign-in flow inside the real `file://` chat page succeeds; `build/_verify_origin.js` 5/5, regressions `_verify_login.js` 37/37, `_verify_paste.js` 24/24, `_verify_session.js` 18/18.
+
+## [1.1.21] - 2026-12-15
+
+### 🐛 Fix: installer "nothing happens on double-click" — truly bypassing the offending plugin (1.1.20's plugin swap was not enough)
+
+- **Finding**: even with the newer `System.dll`, the installer still crashed within one second at the same `memcpy` inside `System::Store` (`0xc0000005`). The crash happens in `.onInit` while computing the default per-user install directory and doing the single-instance check.
+- **Fix**: new `build/patch-nsis-templates.js` (idempotent, run before packaging) patches electron-builder's NSIS templates so the installer never calls `System.dll` / `nsDialogs.dll`:
+  - `multiUser.nsh`: default per-user path hard-coded to `%LOCALAPPDATA%\Programs\${APP_FILENAME}`, removing `System::Store` / `SHGetKnownFolderPath`;
+  - `include/allowOnlyOneInstallerInstance.nsh`: drops `CreateMutex` / `FindWindow` / `GetWindowText` single-instance detection;
+  - `build/installer.nsh`: `customInstallMode` forces "current user only", skipping the per-user/all-users page (which loads the old `nsDialogs.dll`).
+- **Verification**: neither `System.dll` nor `nsDialogs.dll` is extracted at startup; silent `/S` install and full uninstall pass; the GUI wizard completes normally.
+
+## [1.1.20] - 2026-12-15
+
+### 🐛 Investigation: installer exits immediately after launch
+
+- The bundled NSIS `System.dll` plugin is an old 2018 build that crashes in `System::Store` on some Windows configurations. Upgraded all NSIS plugins from the 2018-2019 set to NSIS 3.11 (2025-03 build). This alone did not fix the crash; see 1.1.21.
+
+## [1.1.19] - 2026-12-11
+
+### 🔑 Browser sign-in: no more manual pasting
+
+Since 1.1.16 there has been a fallback route "sign in with system browser + paste callback link". When the browser already has a WorkBuddy session, the cloud redirects straight back to the callback domain, which renders a fallback page saying "the link is incomplete". The URL in the address bar still carries the authorization `code`.
+
+- **Clipboard auto-capture**: while the callback dialog is open, the main process polls the system clipboard every 800 ms; as soon as a callback link appears it is filled in and submitted automatically. Only links carrying `code=` / `error=` with a matching domain are accepted.
+- **Old links are not auto-submitted**: a link already present when the dialog opens is only filled in; only links copied after opening are submitted automatically.
+- **"📋 Read clipboard" button** as a one-click retry, **paste-to-submit**, and explicit error messages for `error=` callbacks or missing `code=`.
+- **Electron 45**: `clipboard.readText()` / `writeText()` now return Promises; the main process awaits both shapes (sync value or Promise).
+
+### Session stability (accumulated from 1.1.16 ~ 1.1.18)
+
+- QR sign-in window is no longer closed by redirects (`setWindowOpenHandler` opens a proper child window); callback URL matching tightened against prefix spoofing.
+- Expired tokens are refreshed silently with a single retry instead of destroying a still-usable refresh token; sign-out offers three choices (this device only / all devices / cancel); session export / import lets you move to another computer without kicking the old one.
+- Sign-in diagnostics record `refreshRotated`, session expiry and 401 counters.
+
+### Verification
+
+- `build/_verify_paste.js` 24 checks, `build/_verify_login.js` 37 checks, `build/_verify_session.js` 18 checks; all also run against packaged builds.
+
+
 ## [1.1.15] - 2026-12-10
 
 ### ⚠️ Important: keeping up with a tightened WorkBuddy cloud policy (update required — AI chat is dead without it)

@@ -62,6 +62,15 @@ contextBridge.exposeInMainWorld("dafeiyu", {
     return () => ipcRenderer.removeListener("dafeiyu-custom-chunk", h);
   },
   /* WorkBuddy 账号登录：主进程开窗 → 截获回调 URL → 回给渲染层换会话 */
-  oauthOpen: (url, redirectTo) => ipcRenderer.invoke("dafeiyu-oauth-open", { url, redirectTo }),
+  oauthOpen: (url, redirectTo, fresh) => ipcRenderer.invoke("dafeiyu-oauth-open", { url, redirectTo, fresh: !!fresh }),
   oauthCancel: () => ipcRenderer.send("dafeiyu-oauth-cancel"),
+  openExternal: (url) => ipcRenderer.invoke("dafeiyu-open-external", url),
+  clipboardRead: () => ipcRenderer.invoke("dafeiyu-clipboard-read"),
+  clipboardWrite: (t) => ipcRenderer.invoke("dafeiyu-clipboard-write", t),
+  /* 登录态迁移：跨机器搬运 session（换电脑不用再登录一次，也就不会踢掉旧设备） */
+  sessionExport: (blob) => ipcRenderer.invoke("dafeiyu-session-export", blob),
+  sessionImport: () => ipcRenderer.invoke("dafeiyu-session-import"),
+  logoutAsk: () => ipcRenderer.invoke("dafeiyu-logout-ask"),
+  diagSave: (obj) => ipcRenderer.invoke("dafeiyu-diag-save", obj),
+  loginTrace: (stage, data) => ipcRenderer.send("dafeiyu-login-trace", stage, data),
 });
